@@ -1,0 +1,417 @@
+namespace bpp
+
+// The preprocessor uses intmax_t / uintmax_t, not ordinary C literal widths.
+@derive(Copy)
+priv struct ExValue {
+    bits: u64,
+    unsigned: bool = false,
+}
+
+@derive(Copy)
+priv enum ExToken {
+    End, Value(ExValue), Open, Close, Question, Colon,
+    Plus, Minus, Not, Complement, Mul, Div, Rem, Shl, Shr,
+    Lt, Le, Gt, Ge, Eq, Ne, BitAnd, BitXor, BitOr, And, Or,
+}
+
+@derive(Copy)
+priv struct ExCursor { at: u64 = 0, token: ExToken = .End }
+
+priv fn ex_bool(value: bool) -> ExValue {
+    ExValue { bits: if value { 1 } else { 0 } }
+}
+
+priv fn ex_peek(text: str, at: u64) -> u8 {
+    if at < text.len() { text.byte(at) } else { 0 }
+}
+
+priv fn ex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    let b = std.text.ascii_lower(c)
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    16
+}
+
+priv fn ex_number(text: str, mut at: u64) -> ExValue fails { std.Malformed } {
+    let base: u64 = 10
+    if text.byte(at) == '0' {
+        base = match std.text.ascii_lower(ex_peek(text, at + 1)) {
+            'x' => 16,
+            'b' => 2,
+            _ => 8,
+        }
+        if base != 8 { at += 2 }
+    }
+    let bits: u64 = 0
+    loop {
+        let d = ex_digit(ex_peek(text, at))
+        if d >= base || bits > (std.u64.MAX - d) / base { fail std.Malformed { at } }
+        bits = bits * base + d
+        at += 1
+        let next = ex_peek(text, at)
+        if next == '\'' {
+            at += 1
+        } else if ex_digit(next) >= base {
+            // A pp-number ending in e/E absorbs an adjacent sign (e.g. 0xE+1).
+            if d == 14 && (next == '+' || next == '-') { fail std.Malformed { at } }
+            break
+        }
+    }
+
+    // U and the width suffix may occur in either order. LL and WB cannot mix case.
+    let unsigned = std.text.ascii_lower(ex_peek(text, at)) == 'u'
+    if unsigned { at += 1 }
+    let width = ex_peek(text, at)
+    if width == 'l' || width == 'L' {
+        at += 1
+        if ex_peek(text, at) == width { at += 1 }
+    } else if width == 'z' || width == 'Z' {
+        at += 1
+    } else if (width == 'w' && ex_peek(text, at + 1) == 'b') || (width == 'W' && ex_peek(text, at + 1) == 'B') {
+        at += 2
+    }
+    if !unsigned && std.text.ascii_lower(ex_peek(text, at)) == 'u' {
+        unsigned = true
+        at += 1
+    }
+    if std.text.is_ascii_alnum(ex_peek(text, at)) || ex_peek(text, at) == '_' {
+        fail std.Malformed { at }
+    }
+    ExValue { bits, unsigned: unsigned || bits > std.i64.MAX.to_u64() }
+}
+
+priv fn ex_escape(text: str, mut at: u64, narrow: bool) -> u64 fails { std.Malformed } {
+    let c = ex_peek(text, at)
+    at += 1
+    match c {
+        '\'' | '"' | '?' | '\\' => c.to_u64(),
+        'a' => 7,
+        'b' => 8,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        'v' => 11,
+        _ => {
+            let octal = c >= '0' && c <= '7'
+            if octal { at -= 1 }
+            let base: u64 = if octal { 8 } else { 16 }
+            let limit: u64 = match c {
+                'x' => std.u64.MAX,
+                'u' => 4,
+                'U' => 8,
+                _ if octal => 3,
+                _ => fail std.Malformed { at: at - 1 },
+            }
+            let start = at
+            let value: u64 = 0
+            while at - start < limit {
+                let digit = ex_digit(ex_peek(text, at))
+                if digit >= base { break }
+                value = value * base + digit
+                if value > 0xffffffff { fail std.Malformed { at } }
+                at += 1
+            }
+            if at == start { fail std.Malformed { at } }
+            if c == 'u' || c == 'U' {
+                let max = if narrow { 127u64 } else { 0x10ffffu64 }
+                if at - start != limit || value > max || (value >= 0xd800 && value <= 0xdfff) {
+                    fail std.Malformed { at }
+                }
+            }
+            value
+        },
+    }
+}
+
+// Android AArch64 has unsigned char and wchar_t. Ordinary multi-character
+// constants pack up to four bytes, most significant byte first.
+priv fn ex_character(text: str, mut at: u64, prefix: str) -> ExValue fails { std.Malformed } {
+    let max: u64 = match prefix {
+        "" | "u8" => 255,
+        "u" => 65535,
+        "U" | "L" => 0xffffffff,
+        _ => fail std.Malformed { at },
+    }
+    at += 1
+    let bits: u64 = 0
+    let count: u8 = 0
+    while ex_peek(text, at) != '\'' {
+        if count >= 4 || (count > 0 && prefix != "") { fail std.Malformed { at } }
+        let c = ex_peek(text, at)
+        if c == 0 || c == '\n' || c == '\r' { fail std.Malformed { at } }
+        let value = if c == '\\' {
+            at += 1
+            ex_escape(text, mut at, max == 255)?
+        } else {
+            if c >= 128 && max == 255 { fail std.Malformed { at } }
+            let decoded = std.text.decode_char(text, at)
+            at += decoded.len
+            decoded.c.to_u64()
+        }
+        if value > max { fail std.Malformed { at } }
+        bits = bits << 8 | value
+        count += 1
+    }
+    if count == 0 { fail std.Malformed { at } }
+    at += 1
+    ExValue { bits, unsigned: true }
+}
+
+priv fn ex_lex(text: str, mut at: u64) -> ExToken fails { std.Malformed } {
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != ' ' && (b < 9 || b > 13) { break }
+        at += 1
+    }
+    if at == text.len() { return .End }
+    let c = text.byte(at)
+    if std.text.is_ascii_digit(c) { return .Value(ex_number(text, mut at)?) }
+    if c == '\'' { return .Value(ex_character(text, mut at, "")?) }
+    if std.text.is_ascii_alpha(c) || c == '_' {
+        let start = at
+        while std.text.is_ascii_alnum(ex_peek(text, at)) || ex_peek(text, at) == '_' { at += 1 }
+        let name = text[start..at]
+        return match name {
+            "and" => .And,
+            "or" => .Or,
+            "not" => .Not,
+            "not_eq" => .Ne,
+            "bitand" => .BitAnd,
+            "bitor" => .BitOr,
+            "xor" => .BitXor,
+            "compl" => .Complement,
+            "and_eq" | "or_eq" | "xor_eq" => fail std.Malformed { at: start },
+            _ if ex_peek(text, at) == '\'' => .Value(ex_character(text, mut at, name)?),
+            _ => .Value(ex_bool(name == "true")),
+        }
+    }
+    at += 1
+    let next = ex_peek(text, at)
+    if next == c && (c == '+' || c == '-') { fail std.Malformed { at: at - 1 } }
+    if next == '=' || next == c {
+        let pair: ExToken = match (c, next) {
+            ('=', '=') => .Eq,
+            ('!', '=') => .Ne,
+            ('<', '=') => .Le,
+            ('>', '=') => .Ge,
+            ('<', '<') => .Shl,
+            ('>', '>') => .Shr,
+            ('&', '&') => .And,
+            ('|', '|') => .Or,
+            _ => .End,
+        }
+        if !(pair is .End) {
+            at += 1
+            return pair
+        }
+    }
+    match c {
+        '(' => .Open,
+        ')' => .Close,
+        '?' => .Question,
+        ':' => .Colon,
+        '+' => .Plus,
+        '-' => .Minus,
+        '*' => .Mul,
+        '/' => .Div,
+        '%' => .Rem,
+        '!' => .Not,
+        '~' => .Complement,
+        '<' => .Lt,
+        '>' => .Gt,
+        '&' => .BitAnd,
+        '^' => .BitXor,
+        '|' => .BitOr,
+        _ => fail std.Malformed { at: at - 1 },
+    }
+}
+
+priv fn ex_precedence(op: ExToken) -> u8 {
+    match op {
+        .Question => 1,
+        .Or => 2,
+        .And => 3,
+        .BitOr => 4,
+        .BitXor => 5,
+        .BitAnd => 6,
+        .Eq | .Ne => 7,
+        .Lt | .Le | .Gt | .Ge => 8,
+        .Shl | .Shr => 9,
+        .Plus | .Minus => 10,
+        .Mul | .Div | .Rem => 11,
+        _ => 0,
+    }
+}
+
+priv fn ex_binary(op: ExToken, a: ExValue, b: ExValue, active: bool, at: u64) -> ExValue fails { std.Malformed } {
+    let x = a.bits
+    let y = b.bits
+    let unsigned = a.unsigned || b.unsigned
+    if op is .Shl | .Shr {
+        if !active { return a }
+        if y >= 64 { fail std.Malformed { at } }
+        let bits = if op is .Shl { x << y } else if a.unsigned { x >> y } else {
+            (x.to_i64() >> y.to_i64()).to_u64()
+        }
+        return ExValue { bits, unsigned: a.unsigned }
+    }
+    let bits = match op {
+        .Plus => x.wrapping_add(y),
+        .Minus => x.wrapping_sub(y),
+        .Mul => x.wrapping_mul(y),
+        .Div | .Rem => {
+            if !active { return ExValue { bits: 0, unsigned } }
+            if y == 0 { fail std.Malformed { at } }
+            if unsigned {
+                if op is .Div { x / y } else { x % y }
+            } else {
+                let lhs = x.to_i64()
+                let rhs = y.to_i64()
+                if lhs == std.i64.MIN && rhs == -1 { fail std.Malformed { at } }
+                if op is .Div { (lhs / rhs).to_u64() } else { (lhs % rhs).to_u64() }
+            }
+        },
+        .BitAnd => x & y,
+        .BitXor => x ^ y,
+        .BitOr => x | y,
+        .Lt => return ex_bool(if unsigned { x < y } else { x.to_i64() < y.to_i64() }),
+        .Le => return ex_bool(if unsigned { x <= y } else { x.to_i64() <= y.to_i64() }),
+        .Gt => return ex_bool(if unsigned { x > y } else { x.to_i64() > y.to_i64() }),
+        .Ge => return ex_bool(if unsigned { x >= y } else { x.to_i64() >= y.to_i64() }),
+        .Eq => return ex_bool(x == y),
+        .Ne => return ex_bool(x != y),
+        .And => return ex_bool(x != 0 && y != 0),
+        .Or => return ex_bool(x != 0 || y != 0),
+        _ => fail std.Malformed { at },
+    }
+    ExValue { bits, unsigned }
+}
+
+// Precedence climbing, with one token of lookahead. Inactive branches still
+// have to parse and supply their signedness to the enclosing conditional.
+priv fn ex_parse(text: str, mut cursor: ExCursor, min: u8, active: bool, depth: u64) -> ExValue fails { std.Malformed } {
+    if depth >= 256 { fail std.Malformed { at: cursor.at } }
+    let first = cursor.token
+    let start = cursor.at
+    cursor.token = ex_lex(text, mut cursor.at)?
+    let left = match first {
+        .Value(v) => v,
+        .Open => {
+            let inner = ex_parse(text, mut cursor, 1, active, depth + 1)?
+            if !(cursor.token is .Close) { fail std.Malformed { at: cursor.at } }
+            cursor.token = ex_lex(text, mut cursor.at)?
+            inner
+        },
+        .Plus | .Minus | .Not | .Complement => {
+            let v = ex_parse(text, mut cursor, 12, active, depth + 1)?
+            match first {
+                .Not => ex_bool(v.bits == 0),
+                .Minus => ExValue { bits: v.bits.wrapping_neg(), unsigned: v.unsigned },
+                .Complement => ExValue { bits: ~v.bits, unsigned: v.unsigned },
+                _ => v,
+            }
+        },
+        _ => fail std.Malformed { at: start },
+    }
+    loop {
+        let op = cursor.token
+        let prec = ex_precedence(op)
+        if prec < min { break }
+        let at = cursor.at
+        cursor.token = ex_lex(text, mut cursor.at)?
+        let truth = left.bits != 0
+        if op is .Question {
+            let yes = ex_parse(text, mut cursor, 1, active && truth, depth + 1)?
+            if !(cursor.token is .Colon) { fail std.Malformed { at: cursor.at } }
+            cursor.token = ex_lex(text, mut cursor.at)?
+            let no = ex_parse(text, mut cursor, 1, active && !truth, depth + 1)?
+            left = ExValue { bits: if truth { yes.bits } else { no.bits }, unsigned: yes.unsigned || no.unsigned }
+        } else {
+            let skip = (op is .And && !truth) || (op is .Or && truth)
+            let right = ex_parse(text, mut cursor, prec + 1, active && !skip, depth + 1)?
+            left = ex_binary(op, left, right, active, at)?
+        }
+    }
+    left
+}
+
+/// Evaluate a comment-free, expanded #if expression. Return the result's
+/// 64-bit pattern, including for uintmax_t values above INT64_MAX.
+pub fn eval_if(text: str) -> i64 fails { std.Malformed } {
+    let cursor = ExCursor {}
+    cursor.token = ex_lex(text, mut cursor.at)?
+    let value = ex_parse(text, mut cursor, 1, true, 0)?
+    if !(cursor.token is .End) { fail std.Malformed { at: cursor.at } }
+    value.bits.to_i64()
+}
+
+test "if: C precedence and associativity" {
+    assert eval_if("1 + 2 * 3 << 2 - 1")? == 14
+    assert eval_if("16 / 4 / 2 + 3 * (5 - 1)")? == 14
+    assert eval_if("2 & 3 == 2")? == 0
+    assert eval_if("2 == 2 < 3")? == 0
+    assert eval_if("!0 || 0 && 1 ? 2 : 3")? == 2
+    assert eval_if("1 ? 0 ? 2 : 3 : 4")? == 3
+    assert eval_if("1 ? 0 : 1 ? 2 : 3")? == 0
+}
+
+test "if: names, C++ operators and whitespace" {
+    assert eval_if("\tunknown_49 || !__FOO__ && 3\r\n")? == 1
+    assert eval_if("true and not false or _MISSING")? == 1
+    assert eval_if("true\u{b}and'A'")? == 1
+    assert eval_if("2 bitand 7 xor 5 bitor 8")? == 15
+    assert eval_if("compl 0 not_eq 0")? == 1
+    assert eval_if("or2 + and_more + trueish")? == 0
+}
+
+test "if: bases, separators, suffixes and characters" {
+    assert eval_if("0b10'11uL + 010 + 0XfFll + 1'000zu")? == 1274
+    assert eval_if("0B110UL == 06Lu && +6U == 0x6LLU")? == 1
+    assert eval_if("3wb + 2UWB == 5 && -1 > 3wbu")? == 1
+    assert eval_if("'A' == '\\x41' && '\\101' == L'A'")? == 1
+    assert eval_if("'\\n' + '\\t' + '\\0'")? == 19
+    assert eval_if("'\\'' == 39 && '\\\\' == 92 && 'AB' == 0x4142")? == 1
+    assert eval_if("u8'a' == 97 && u'\\u03bb' == L'λ' && U'\\U0001F680' == 0x1F680")? == 1
+    assert eval_if("'\\xff' == 255 && -1 > 'A'")? == 1
+}
+
+test "if: signed and unsigned 64-bit conversions" {
+    assert eval_if("-7 / 3 == -2 && -7 % 3 == -1")? == 1
+    assert eval_if("-1 <= 0 && -1 > 0u && 0U < -1")? == 1
+    assert eval_if("-1LL == 0xffffffffffffffff && 1 != ~0u")? == 1
+    assert eval_if("~0ULL / 2")? == std.i64.MAX
+    assert eval_if("-1u % 16")? == 15
+    assert eval_if("-8 >> 1u")? == -4
+    assert eval_if("(~0U >> 63) == 1 && (1ULL << 63) >= 1")? == 1
+    assert eval_if("18446744073709551615ULL + 1")? == 0
+    assert eval_if("9223372036854775807 + 1")? == std.i64.MIN
+    assert eval_if("0x8000000000000000")? == std.i64.MIN
+    assert eval_if("(-1 < 0U) - 1 < 0")? == 1
+}
+
+test "if: short circuit skips arithmetic but preserves conditional conversions" {
+    assert eval_if("0 && (1 / 0)")? == 0
+    assert eval_if("1 || (3 % 0)")? == 1
+    assert eval_if("0 ? 1 << 70 : 4 ? 6 : 1 / 0")? == 6
+    assert eval_if("(1 ? -1 : 1U / 0) < 0")? == 0
+    assert eval_if("(0 ? 0U << -1 : -1) > 0")? == 1
+    assert eval_if("(1 ? -1 : 1 << 2U) < 0")? == 1
+}
+
+test "if: invalid expressions fail rather than trap or silently truncate" {
+    for text in ["", "()", "(3", "1 2", "2)", "foo(1)", "0 && (2 + )", "1 ? 2", "1 ? : 0",
+                 "++1", "1--1", "1 = 2", "1.0", "0x", "0b12", "09", "4Llu", "1uu", "0xE+1",
+                 "0and 1", "1''2", "18446744073709551616u", "''", "'a", "'\\", "'\\x'", "'\\400'",
+                 "3wB", "u8'\\u00ff'", "'é'", "0\u{0}1",
+                 "L'\\U00110000'", "u'\\udc00'", "'\\xffffffffffffffffffffffff'", "名字", "\"abc\"",
+                 "1 / 0", "0U % 0", "1 << -1", "1 >> 64", "(-9223372036854775807 - 1) / -1",
+                 "(-9223372036854775807 - 1) % -1", "0 || 1 / 0", "1 ? 1 / 0 : 0"] {
+        let result = try eval_if(text)
+        assert result.is_err()
+    }
+    let nested = ""
+    for _ in 0..1000u64 { nested.push("!") }
+    nested.push("1")
+    assert (try eval_if(nested)).is_err()
+}

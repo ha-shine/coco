@@ -1,0 +1,211 @@
+"""Development only. Regenerate the data section of profile.blood from the NDK.
+
+No project sources or build requests are inputs. Local Clang 18 development
+headers provide candidate spellings; only the NDK driver decides their values.
+"""
+
+import os
+import re
+import subprocess
+from collections import defaultdict
+from pathlib import Path
+
+CLANG = Path(os.environ["PP_NDK_BIN"]) / "clang"
+BASIC = Path("/usr/lib/llvm-18/include/clang/Basic")
+TARGET = os.environ["NDK_FLAGS"].split()
+MARKER = "// Generated profile tables follow.\n"
+
+
+def ndk(lang, flags, source=""):
+    return subprocess.check_output(
+        [CLANG, *TARGET, "-x", lang, "-E", *flags, "-"], text=True, input=source
+    )
+
+
+def predefines(lang, *flags):
+    rows = set()
+    for row in ndk(lang, ["-dM", *flags]).splitlines():
+        assert row.startswith("#define ")
+        key, _, value = row[8:].partition(" ")
+        assert key.isidentifier(), f"unexpected function macro: {key}"
+        rows.add(f"{key}={value}")
+    return rows
+
+
+def def_tables():
+    # Select the modes without any separately switchable predefines.
+    def base(lang, dialect):
+        return predefines(lang, "-std=" + dialect, "-fno-pic", "-fno-exceptions", "-fno-rtti") - {
+            "__STRICT_ANSI__=1",
+            "__NO_INLINE__=1",
+        }
+
+    c = base("c", "c17")
+    cpp17 = base("c++", "c++17")
+    cpp20 = base("c++", "c++20")
+    cpp = cpp17 & cpp20
+    common = c & cpp
+    return {
+        "common": common,
+        "c": c - common,
+        "cpp_common": cpp - common,
+        "cpp17": cpp17 - cpp,
+        "cpp20": cpp20 - cpp,
+    }
+
+
+def candidates():
+    def names(pattern, *files):
+        return {
+            word
+            for filename in files
+            for word in re.findall(pattern, (BASIC / filename).read_text(), re.M)
+        }
+
+    keywords = names(
+        r"^\w*(?:KEYWORD|TRAIT)\w*\(\s*(\w+)", "TokenKinds.def", "RegularKeywordAttrInfo.inc"
+    )
+    keywords |= names(r'^ALIAS\("(\w+)"', "TokenKinds.def")
+    transforms = names(r"^TRANSFORM_TYPE_TRAIT_DEF\(\w+, (\w+)\)", "TransformTypeTraits.def")
+    keywords |= {"__" + name for name in transforms}
+    builtins = keywords | names(
+        r"^\w*BUILTIN\(\s*(\w+)\b",
+        "Builtins.def",
+        "BuiltinsAArch64.def",
+        "BuiltinsARM.def",
+        "BuiltinsX86.def",
+        "BuiltinsX86_64.def",
+        "arm_neon.inc",
+        "arm_fp16.inc",
+    )
+    builtins |= names(r"^\s*BTK(__\w+)", "Builtins.h")
+    features = names(r"^(?:FEATURE|EXTENSION)\((\w+)", "Features.def")
+    warnings = names(r"^DIAG_ENTRY\(\w+ /\* (\S+) \*/", "DiagnosticGroups.inc")
+    attrs = defaultdict(set)
+    for line in (BASIC / "AttrHasAttributeImpl.inc").read_text().splitlines():
+        if syntax := re.search(r"::Syntax::AS_(\w+):", line):
+            kind, scope = syntax[1], ""
+        if vendor := re.search(r'ScopeName == "(\w+)"', line):
+            scope = vendor[1] + "::"
+        if attr := re.search(r'\.Case\("(\w+)"', line):
+            attrs[kind].add(scope + attr[1])
+    return {
+        "__has_feature": features,
+        "__has_extension": features,
+        "__has_builtin": builtins,
+        "__has_constexpr_builtin": builtins,
+        "__has_attribute": attrs["GNU"],
+        "__has_cpp_attribute": attrs["CXX11"],
+        "__has_c_attribute": attrs["C23"],
+        "__has_declspec_attribute": attrs["Declspec"],
+        "__has_warning": {"-W" + warning for warning in warnings},
+        "__is_identifier": keywords,
+    }
+
+
+def probe(lang, flags):
+    probes = []
+    code = []
+    for op, names in candidates().items():
+        if op == ("__has_c_attribute" if lang == "c++" else "__has_cpp_attribute"):
+            continue
+        for name in sorted(names):
+            arg = f'"{name}"' if op == "__has_warning" else name
+            probes.append((op, name))
+            code.append(f"{op}({arg})\n")
+    values = ndk(lang, ["-P", *flags], "".join(code)).split()
+    assert len(values) == len(probes)
+    return {query: int(value.rstrip("L")) for query, value in zip(probes, values)}
+
+
+def query_tables():
+    modes = ("gnu17", "c17", "gnu++17", "c++17", "gnu++20", "c++20")
+    supported = defaultdict(set)
+    for mode in modes:
+        table = probe("c++" if "++" in mode else "c", ["-std=" + mode])
+        for (op, name), value in table.items():
+            if op == "__has_extension" and value == table["__has_feature", name]:
+                continue  # The extension lookup falls through to the feature lookup.
+            if value != int(op == "__is_identifier"):
+                supported[op, name, value].add(mode)
+
+    labels = {
+        frozenset(modes): "both",
+        frozenset(modes[:2]): "c",
+        frozenset(modes[2:]): "cpp",
+        frozenset(modes[4:]): "cpp20",
+        frozenset(modes[::2]): "gnu",
+        frozenset(modes) - {"c17"}: "gnu_or_cpp",
+    }
+    tables = defaultdict(set)
+    for (op, name, value), available in supported.items():
+        tables[op, labels[frozenset(available)], value].add(name)
+    return tables
+
+
+def block(label, lines):
+    assert all('"""' not in line and "$" not in line and "\\" not in line for line in lines)
+    return f'priv const prof_{label}: str = """\n' + "\n".join(lines) + '\n"""\n'
+
+
+def grouped_keys(names):
+    # Delimit both ends so a substring never counts as a supported spelling.
+    lines = []
+    row = "|"
+    for name in sorted(names):
+        assert "|" not in name
+        if len(row) + len(name) > 108:
+            lines.append(row)
+            row = "|"
+        row += name + "|"
+    lines.append(row)
+    return lines
+
+
+def generate():
+    tables = [block(label, sorted(values)) for label, values in def_tables().items()]
+    lookup = ["priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {"]
+    guards = {
+        "both": "",
+        "c": "!cpp && ",
+        "cpp": "cpp && ",
+        "cpp20": "cpp && cpp20 && ",
+        "gnu": "!strict && ",
+        "gnu_or_cpp": "(!strict || cpp) && ",
+    }
+    queries = query_tables()
+    for op in sorted({group[0] for group in queries}):
+        condition = f'op == "{op}"'
+        if op == "__has_feature":
+            condition += ' || op == "__has_extension"'
+        lookup.append(f"    if {condition} {{")
+        for (kind, mode, value), choices in sorted(queries.items()):
+            if kind != op:
+                continue
+            label = f"{op[2:]}_{mode}_{value}"
+            guard = guards[mode]
+            # Keep scans of the large builtin and diagnostic sets bounded.
+            buckets = defaultdict(set)
+            large = sum(map(len, choices)) > 8000
+            for choice in choices:
+                buckets[(len(choice) + 2) // 4 if large else 0].add(choice)
+            for index, names in sorted(buckets.items()):
+                suffix = f"_len{index}" if large else ""
+                length = f"key.len() / 4 == {index} && " if large else ""
+                tables.append(block(label + suffix, grouped_keys(names)))
+                lookup.append(
+                    f"        if {guard}{length}prof_{label}{suffix}.contains(key) {{ return {value} }}"
+                )
+        if op != "__has_extension":
+            lookup.append("        return " + str(int(op == "__is_identifier")))
+        lookup.append("    }")
+    lookup.extend(["    0", "}", ""])
+    return "\n".join(["\n".join(lookup), *tables])
+
+
+if __name__ == "__main__":
+    assert "12285214" in subprocess.check_output([CLANG, "--version"], text=True)
+    path = Path("profile.blood")
+    prefix, marker, _ = path.read_text().partition(MARKER)
+    assert marker
+    path.write_text(prefix + marker + "\n" + generate())

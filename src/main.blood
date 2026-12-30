@@ -1,0 +1,1017 @@
+namespace bpp
+
+extern service Socket {
+    fn send(packet: [u8]) -> i32 = "pp_send"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 = "accept"
+    fn receive(fd: i32, mut packet: [u8], mut streams: [i32]) -> i64 = "pp_receive"
+    fn reply(fd: i32, status: i32) -> i32 = "pp_reply"
+    fn write(fd: i32, data: [u8]) -> i32 = "pp_write"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+priv const NONE: u32 = 0xffffffff
+// Send output in pieces, so the reader can work alongside and no request
+// needs room for a whole translation unit.
+priv const PIECE: u64 = 262144
+// Offsets have 32 bits. A worker starts over long before a table can need more.
+// It leaves the shared tables then and goes on with tables of its own.
+priv const LIMIT: u64 = 268435456
+
+// What one worker keeps for itself. seen and once hold the last request that
+// met a path or was told to skip a source. folder lists the names in a
+// directory, or is 1 if it cannot be listed. All four go by number.
+priv struct Cache {
+    memo: bool, x: Expander, request: u32 = 0, fingerprint: bool = false,
+    seen: Vec<u32>, once: Vec<u32>, folder: Vec<u32>, folders: Vec<Map<str, bool>> = [],
+    names: Vec<u32> = [], head: u64 = 0, out: Vec<u8> = [], deps: Vec<u8> = [], peers: [u64; 3] = [0, 0, 0],
+}
+
+priv struct Unit {
+    config: u32, out: i32, err: i32, sent: u64 = 0, broken: bool = false,
+    loaded: u64 = 0, reused: u64 = 0, hits: u64 = 0, misses: u64 = 0, saved: u64 = 0, errors: u64 = 0,
+}
+
+priv fn new_cache(memo: bool, move r: Rooms) -> Cache {
+    let c = Cache {
+        memo, x: mx_new(move r), seen: Vec.filled<u32>(ROWS[IN_WORDS], 0),
+        once: Vec.filled<u32>(ROWS[IN_SOURCES], 0), folder: Vec.filled<u32>(ROWS[IN_WORDS], 0),
+        out: Vec.with_capacity_u8(2 * PIECE),
+    }
+    c.folders.push(Map.new())
+    c.folders.push(Map.new())
+    c
+}
+
+priv fn full(w: Tables) -> bool {
+    let entries = sh_used(w, IN_LISTS) + sh_used(w, IN_KIDS)
+    if sh_used(w, IN_TEXT) + 4 * entries + 8192 * sh_used(w, IN_CONFIGS) > LIMIT { return true }
+    for table in 0..ROWS.len() { if sh_used(w, table) > ROWS[table] / 2 { return true } }
+    false
+}
+
+priv fn issue(mut u: Unit, message: str) needs { Socket } {
+    u.errors += 1
+    if u.errors <= 16 { let _rc = Socket.write(u.err, "$message\n") }
+}
+
+priv fn flush(mut c: Cache, mut u: Unit) needs { Socket } {
+    u.sent += c.out.len()
+    if !u.broken && Socket.write(u.out, c.out) != 0 { u.broken = true }
+    c.out.clear()
+}
+
+// A path has the number of the word that spells it.
+@inline
+priv fn path_id(w: Tables, mut c: Cache, path: str) -> u32 { mx_intern(w, mut c.x.r, path, 0, path.len()) }
+
+// Include guards count every piece of the file, even those that never act.
+priv struct Guard { name: str = "", count: u64 = 0, nesting: u64 = 0, closed: u64 = 0, spoiled: bool = false }
+
+priv fn track(mut g: Guard, kind: str, text: str) {
+    g.count += 1
+    if g.count == 1 && kind == "ifndef" { g.name.push(text) }
+    if (g.count == 1 && kind != "ifndef") || (g.count == 2 && (kind != "define" || text != g.name)) { g.spoiled = true }
+    if g.closed != 0 { return }
+    if kind == "if" || kind == "ifdef" || kind == "ifndef" { g.nesting += 1 }
+    if kind == "endif" && g.nesting > 0 { g.nesting -= 1 }
+    if g.nesting == 0 { g.closed = g.count }
+    if g.nesting == 1 && (kind == "else" || kind.starts_with("elif")) { g.spoiled = true }
+}
+
+@derive(Copy)
+priv struct Branch { last: u64, otherwise: bool = false }
+
+// Text of an op.
+priv fn hold(w: Tables, mut c: Cache, mut op: Op, text: str) {
+    op.at = sh_text(w, mut c.x.r, text)
+    op.end = op.at + text.len().to_u32()
+}
+
+priv fn kind_code(k: Kind) -> u32 {
+    match k {
+        .Text => 0, .If => 1, .Ifdef => 2, .Ifndef => 3, .Elif => 4, .Elifdef => 5, .Elifndef => 6, .Else => 7,
+        .Endif => 8, .Define => 9, .Undef => 10, .Include => 11, .IncludeNext => 12, .Import => 13, .Once => 14,
+        .Pragma => 15, .Error => 16, .Unmatched => 17, .Unterminated => 18, .Skip => 19,
+    }
+}
+
+priv fn load(w: Tables, mut c: Cache, path: u32, move s: str) -> u32 needs { Pool } {
+    // Hash the original bytes, including directives, comments, and line endings.
+    let digest = [0u32, 0, 0, 0]
+    Pool.hash(s, mut digest)
+    let clock = s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
+    if s.contains("\r") { s = lx_newlines(s) }
+    let ops = Vec.new<Op>()
+    let includes = 0u32
+    let guard = Guard {}
+    let open = Vec.new<Branch>()
+    let broken = false
+    let cursor = lx_cursor {}
+    let line = ""
+    let splices = Vec.new<(u32, u32)>()
+    while cursor.pos < s.len() {
+        let cut = lx_next(s, mut cursor, mut line, mut splices)
+        let block: view str = line[..cut.text]
+        if !block.trim_view().is_empty() {
+            track(mut guard, "", "")
+            if !broken {
+                let o = Op { kind: .Text, line: cut.line.to_u32(), arg: sh_take(w, mut c.x.r, IN_BLOCKS, 1).to_u32() }
+                if splices.len() != 0 {
+                    let jumps: Vec<u32> = [(2 * splices.len()).to_u32()]
+                    for j in splices { jumps.push(j.0); jumps.push(j.1) }
+                    o.next = sh_list(w, mut c.x.r, jumps)
+                }
+                hold(w, mut c, mut o, block)
+                ops.push(o)
+            }
+        }
+        if cut.name == cut.name_end { continue }
+        let k: view str = line[cut.name..cut.name_end]
+        let text: view str = line[cut.body..cut.body_end]
+        track(mut guard, k, text)
+        if broken { continue }
+        let i = ops.len()
+        let op = Op { kind: .Skip, line: cut.directive.to_u32() }
+        if k == "define" {
+            op.arg = mx_definition(w, mut c.x, text)
+            if op.arg != 0 {
+                op.kind = .Define
+                op.next = w.macros.rows[op.arg.to_u64()].word
+            }
+        } else if k == "undef" {
+            op.kind = .Undef
+            op.arg = mx_intern(w, mut c.x.r, text, 0, text.len())
+        } else if k == "if" || k == "ifdef" || k == "ifndef" {
+            open.push(Branch { last: i })
+            if k == "if" {
+                op.kind = .If
+                op.arg = sh_take(w, mut c.x.r, IN_BLOCKS, 1).to_u32()
+                hold(w, mut c, mut op, text)
+            } else {
+                op.kind = if k == "ifdef" { .Ifdef } else { .Ifndef }
+                op.arg = mx_intern(w, mut c.x.r, text, 0, text.len())
+            }
+        } else if k == "elif" || k == "elifdef" || k == "elifndef" || k == "else" || k == "endif" {
+            let n = open.len()
+            let reason = if n == 0 { "unmatched #$k" }
+                else if k != "endif" && open[n - 1].otherwise { "#$k after #else" } else { "" }
+            if !reason.is_empty() {
+                op.kind = .Unmatched
+                hold(w, mut c, mut op, reason)
+                broken = true
+            } else {
+                ops[open[n - 1].last].next = i.to_u32()
+                open[n - 1].last = i
+                if k == "endif" {
+                    op.kind = .Endif
+                    open.truncate(n - 1)
+                } else if k == "else" {
+                    op.kind = .Else
+                    open[n - 1].otherwise = true
+                } else if k == "elif" {
+                    op.kind = .Elif
+                    op.arg = sh_take(w, mut c.x.r, IN_BLOCKS, 1).to_u32()
+                    hold(w, mut c, mut op, text)
+                } else {
+                    op.kind = if k == "elifdef" { .Elifdef } else { .Elifndef }
+                    op.arg = mx_intern(w, mut c.x.r, text, 0, text.len())
+                }
+            }
+        } else if k == "include" || k == "include_next" || k == "import" {
+            op.kind = if k == "include" { .Include } else if k == "import" { .Import } else { .IncludeNext }
+            op.arg = NONE
+            if text.starts_with("<") || text.starts_with("\"") {
+                op.arg = includes
+                includes += 1
+            }
+            hold(w, mut c, mut op, text)
+        } else if k == "pragma" {
+            if text == "once" { op.kind = .Once } else {
+                let shown = pragma_line(text)
+                if !shown.is_empty() {
+                    op.kind = .Pragma
+                    hold(w, mut c, mut op, shown)
+                }
+            }
+        } else if k != "line" && k != "warning" {
+            op.kind = .Error
+            hold(w, mut c, mut op, "#$k $text")
+        }
+        ops.push(op)
+    }
+    // A failed branch of an unfinished conditional leads to the diagnostic.
+    if open.len() != 0 {
+        if !broken { ops.push(Op { kind: .Unterminated, line: 0 }) }
+        let last = (ops.len() - 1).to_u32()
+        for b in open { ops[b.last].next = last }
+    }
+    let name = if guard.count >= 3 && !guard.spoiled && guard.closed == guard.count {
+        mx_intern(w, mut c.x.r, guard.name, 0, guard.name.len())
+    } else { 0 }
+    let first = sh_take(w, mut c.x.r, IN_OPS, ops.len())
+    for i in 0..ops.len() {
+        let o = ops[i]
+        sh_set(w.ops.cells, 6 * (first + i), [kind_code(o.kind), o.line, o.at, o.end, o.arg, o.next])
+    }
+    let id = sh_take(w, mut c.x.r, IN_SOURCES, 1)
+    let row = std.mem.size_of<Source>() / 4 * id
+    sh_set(w.sources.cells, row, [first.to_u32(), ops.len().to_u32(), name, includes, path, c.x.r.worker])
+    sh_set(w.sources.cells, row + 6, digest)
+    w.sources.cells[row + 10].store(if clock { 1 } else { 0 }, .Relaxed)
+    id.to_u32()
+}
+
+// Each record starts with a tag. Paths cannot contain NUL. Digests are always
+// 16 bytes; no process-local table indices or output filenames enter the key.
+priv fn record(mut bytes: Vec<u8>, tag: u8, path: str, digest: [u32]) {
+    bytes.push_byte(tag)
+    bytes.push_str(path)
+    bytes.push_byte(0)
+    for d in digest {
+        for i in 0u32..4 { bytes.push_byte(((d >> (8 * i)) & 255).to_u8()) }
+    }
+}
+
+// One immutable compiler, worker or binary PCH per absolute path per pool.
+// An unreadable file is never represented by an empty or previous digest.
+priv fn binary(w: Tables, mut c: Cache, path: str) -> bool needs { Pool } {
+    let key = path_id(w, mut c, "\u{3}$path").to_u64()
+    let at = w.means[key].load(.Acquire)
+    if at == 0 {
+        let held = Pool.lock(c.x.r.fd, 1 + key, true)
+        if held != 0 { return false }
+        at = w.means[key].load(.Acquire)
+        if at == 0 {
+            let digest = [0u32, 0, 0, 0]
+            if Pool.binary(path, mut digest) == 0 {
+                at = sh_first(w.means[key], sh_list(w, mut c.x.r, digest))
+            }
+        }
+        let _free = Pool.lock(c.x.r.fd, 1 + key, false)
+        if at == 0 { return false }
+    }
+    record(mut c.out, 'B', path, w.lists.rows[at.to_u64()..at.to_u64() + 4])
+    true
+}
+
+// The number of a source that some worker has read, or NONE.
+@inline
+priv fn read_already(w: Tables, mut c: Cache, mut u: Unit, path: u32) -> u32 {
+    let id = w.means[path.to_u64()].load(.Acquire)
+    if id == 0 { return NONE }
+    u.reused += 1
+    id
+}
+
+priv fn source_id(w: Tables, mut c: Cache, mut u: Unit, path: u32) -> u32 needs { std.sys.Fs, Socket, Pool } {
+    let known = read_already(w, mut c, mut u, path)
+    if known != NONE { return known }
+    // Alias paths share #pragma once identity, but __FILE__ retains the spelling.
+    let spelling = mx_word(w, path).to_owned()
+    let canonical = path_id(w, mut c, std.path.normalize(spelling))
+    // One worker reads the file. Others that need it wait for the result.
+    let lock = 1 + canonical.to_u64()
+    let _held = Pool.lock(c.x.r.fd, lock, true)
+    known = read_already(w, mut c, mut u, canonical)
+    if known == NONE {
+        let text = std.sys.Fs.read_text(spelling) catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+            let _free = Pool.lock(c.x.r.fd, lock, false)
+            issue(mut u, "cannot read $spelling")
+            return NONE
+        } }
+        // #pragma once needs one number per file, even if locks do not work here.
+        known = sh_first(w.means[canonical.to_u64()], load(w, mut c, path, move text))
+        u.loaded += 1
+    }
+    let _free = Pool.lock(c.x.r.fd, lock, false)
+    w.means[path.to_u64()].store(known, .Release)
+    known
+}
+
+priv fn place_id(w: Tables, mut c: Cache, config: u32, path: u32, next: u64) -> u32 {
+    let hash = sh_mix(path.to_u64(), (config.to_u64() << 32) | next)
+    let key = [path, next.to_u32(), config]
+    let known = sh_enter(w.place_slots, hash, w.places.cells, PLACE, key, 0)
+    if known != 0 { return known }
+    let id = sh_take(w, mut c.x.r, IN_PLACES, 1)
+    sh_set(w.places.cells, PLACE * id, key)
+    sh_enter(w.place_slots, hash, w.places.cells, PLACE, key, id.to_u32())
+}
+
+priv fn place_at(w: Tables, mut c: Cache, config: u32, path: str, next: u64) -> u32 {
+    let id = path_id(w, mut c, path)
+    place_id(w, mut c, config, id, next)
+}
+
+// Most probes along a search list miss, and one listing answers all of them.
+priv fn folder(w: Tables, mut c: Cache, dir: u32) -> u64 needs { std.sys.Fs } {
+    let i = dir.to_u64()
+    if c.folder[i] == 0 {
+        c.folder[i] = 1
+        let path = mx_word(w, dir).to_owned()
+        if (try std.sys.Fs.list(path)).ok() is .Some(entries) {
+            let names = Map.with_capacity<str, bool>(entries.len())
+            for e in entries { names.insert(e.name.clone(), true) }
+            c.folder[i] = c.folders.len().to_u32()
+            c.folders.push(names)
+        }
+    }
+    c.folder[i].to_u64()
+}
+
+// Whether path, which is file below dir, exists.
+priv fn present(w: Tables, mut c: Cache, dir: u32, file: str, path: str) -> bool needs { std.sys.Fs } {
+    let head = std.text.find(file, "/") ?? file.len()
+    let listed = if head == 0 || file.starts_with(".") { 1 } else { folder(w, mut c, dir) }
+    if listed == 1 { return std.sys.Fs.exists(path) ?? false }
+    if !c.folders[listed].contains_str(file[..head]) { return false }
+    if head == file.len() { return true }
+    let next = path_id(w, mut c, path[..path.len() - file.len() + head])
+    present(w, mut c, next, file[head + 1..], path)
+}
+
+priv fn parent_id(w: Tables, mut c: Cache, path: u32) -> u32 {
+    let known = w.parents[path.to_u64()].load(.Acquire)
+    if known != 0 { return known }
+    let dir = std.path.parent(mx_word(w, path)) ?? ""
+    let id = path_id(w, mut c, dir)
+    w.parents[path.to_u64()].store(id, .Release)
+    id
+}
+
+/// The place an include reaches, or 0.
+priv fn locate(w: Tables, mut c: Cache, config: u32, spec: str, parent: u32, start: u64) -> u32 needs { std.sys.Fs } {
+    let local = spec.starts_with("\"") && start == 0
+    let dir = if local { parent_id(w, mut c, parent) } else { NONE }
+    let word = mx_intern(w, mut c.x.r, spec, 0, spec.len())
+    let hash = sh_mix((dir.to_u64() << 32) | word.to_u64(), (config.to_u64() << 32) | start)
+    let key = [config, start.to_u32(), word, dir]
+    let known = sh_enter(w.lookup_slots, hash, w.lookups.cells, 6, key, 0)
+    if known != 0 {
+        let it = w.lookups.rows[known.to_u64()]
+        if it.owner != c.x.r.worker { c.peers[2] += 1 }
+        return it.place
+    }
+    let found = 0u32
+    if spec.len() >= 3 && ((spec.starts_with("<") && spec.ends_with(">")) ||
+                            (spec.starts_with("\"") && spec.ends_with("\""))) {
+        let file = spec[1..spec.len() - 1].clone()
+        let rooted = file.starts_with("/")
+        if rooted {
+            if std.sys.Fs.exists(file) ?? false { found = place_at(w, mut c, config, file, 0) }
+        } else if local {
+            let base = mx_word(w, dir).to_owned()
+            let path = std.path.join(base, file)
+            if present(w, mut c, dir, file, path) { found = place_at(w, mut c, config, path, 0) }
+        }
+        if found == 0 && !rooted {
+            let g = w.configs.rows[config.to_u64()]
+            for i in start..(g.forced - g.dirs).to_u64() {
+                let d = w.lists.rows[g.dirs.to_u64() + i]
+                let path = "${mx_word(w, d)}/$file"
+                if present(w, mut c, d, file, path) {
+                    found = place_at(w, mut c, config, path, i + 1)
+                    break
+                }
+            }
+        }
+    }
+    let id = sh_take(w, mut c.x.r, IN_LOOKUPS, 1)
+    sh_set(w.lookups.cells, 6 * id, key)
+    sh_set(w.lookups.cells, 6 * id + 4, [found, c.x.r.worker])
+    let _row = sh_enter(w.lookup_slots, hash, w.lookups.cells, 6, key, id.to_u32())
+    found
+}
+
+priv fn dependency(w: Tables, mut c: Cache, path: u32) {
+    let i = path.to_u64()
+    if c.seen[i] != c.request {
+        c.seen[i] = c.request
+        c.deps.push_str(" \\\n  ")
+        c.deps.push_str(mx_word(w, path))
+    }
+}
+
+// Answers the operators in an expanded text. Sets query if the answer depends
+// on the place, and otherwise records what else it depends on.
+priv fn features(w: Tables, mut c: Cache, u: Unit, move value: str, place: u32, mut query: bool) -> str needs { std.sys.Fs } {
+    if value.contains("__") {
+        for op in ["__has_include_next", "__has_include", "__has_cpp_attribute", "__has_c_attribute",
+            "__has_builtin", "__has_constexpr_builtin", "__has_attribute", "__has_feature", "__has_extension",
+            "__has_declspec_attribute", "__has_warning", "__is_identifier"] {
+            let from: u64 = 0
+            loop {
+                let pos = std.text.find_from(value, op, from) ?? value.len()
+                if pos == value.len() { break }
+                from = pos + op.len()
+                let tail = std.text.trim_start_view(value[from..value.len()])
+                if !tail.starts_with("(") { continue }
+                let end = std.text.find(tail, ")") ?? tail.len()
+                if end == tail.len() { break }
+                let arg = std.text.trim(tail[1..end])
+                let result: i64 = if op == "__has_include" || op == "__has_include_next" {
+                    query = true
+                    let at = w.places.rows[place.to_u64()]
+                    let start = if op == "__has_include_next" { at.next.to_u64() } else { 0 }
+                    let found = locate(w, mut c, u.config, arg, at.path, start)
+                    if c.fingerprint {
+                        c.out.push_byte(if found == 0 { 'N' } else { 'Y' })
+                        if found != 0 { c.out.push_str(mx_word(w, w.places.rows[found.to_u64()].path)) }
+                        c.out.push_byte(0)
+                    }
+                    if found == 0 { 0 } else { dependency(w, mut c, w.places.rows[found.to_u64()].path); 1 }
+                } else {
+                    for word in [MX_CPP, MX_CONCEPTS, MX_STRICT] { mx_consult(mut c.x, word) }
+                    prof_feature_mode(op, arg, mx_live(c.x, MX_CPP) != 0, mx_live(c.x, MX_CONCEPTS) != 0, mx_live(c.x, MX_STRICT) != 0)
+                }
+                let suffix = if result > 1 { "L" } else { "" }
+                value = "${value[0..pos]}$result$suffix${tail[end + 1..tail.len()]}"
+                from = pos + 1
+            }
+        }
+    }
+    value
+}
+
+priv fn pragma_line(body: str) -> str {
+    if body == "region" || body.starts_with("region ") || body.starts_with("endregion") { return "" }
+    if body.starts_with("mark ") || body.starts_with("clang deprecated(") { return "" }
+    if body == "clang system_header" || body == "GCC system_header" || body.starts_with("push_macro") || body.starts_with("pop_macro") { return "" }
+    "\n#pragma $body\n"
+}
+
+priv fn pragmas(text: str) -> str {
+    let result = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        i = mx_end(text, start)
+        if text[start..i] != "_Pragma" { continue }
+        let open = mx_skip(text, i)
+        if open == text.len() || text.byte(open) != '(' { continue }
+        let quote = mx_skip(text, open + 1)
+        if quote == text.len() || text.byte(quote) != '"' { continue }
+        let end = mx_end(text, quote)
+        let close = mx_skip(text, end)
+        if close == text.len() || text.byte(close) != ')' || end < quote + 2 { continue }
+        let body = std.text.replace(text[quote + 1..end - 1].clone(), "\\\"", "\"").replace("\\\\", "\\")
+        result.push(text[last..start])
+        result.push(pragma_line(body))
+        i = close + 1
+        last = i
+    }
+    result.push(text[last..text.len()])
+    result
+}
+
+@inline
+priv fn op_text(w: Tables, op: Op) -> view str from { w } { w.text[op.at.to_u64()..op.end.to_u64()] }
+
+priv fn has_operator(text: str) -> bool { text.contains("__has_") || text.contains("__is_identifier") }
+
+// The first cell of a block describes its distinct names: where they are in
+// Tables.lists, how many, and two bits. A raw block can contain operators that
+// work on text, so it cannot be copied through even when no name is defined.
+// The cell is 0 until some worker reaches the block. The second cell leads to
+// the latest result. It also records whether a plain copy has gone out.
+priv const SCANNED: u64 = 1
+priv const RAW: u64 = 2
+priv const SEEN: u64 = 1 << 32
+
+// Find a result that still holds. Leaves the live macros of the block in x.live.
+priv fn recall(w: Tables, mut c: Cache, block: u64, scan: u64) -> u32 {
+    c.x.live.clear()
+    let from = scan >> 32
+    for i in from..from + ((scan & 0xffffffff) >> 2) {
+        let id = c.x.defs[w.lists.rows[i].to_u64()]
+        if id != 0 { c.x.live.push(id) }
+    }
+    let live = c.x.live.len()
+    if live == 0 && scan & RAW == 0 { return 0 }
+    let keys = w.lists.rows
+    let v = w.blocks[2 * block + 1].load(.Acquire).to_u32()
+    while v != 0 {
+        let it = w.variants.rows[v.to_u64()]
+        let key = it.key.to_u64()
+        if it.live.to_u64() == live && keys[key..key + live] == c.x.live[0..live] {
+            let holds = true
+            let k = key + live
+            for _ in 0..it.uses {
+                if c.x.defs[keys[k].to_u64()] != keys[k + 1] { holds = false; break }
+                k += 2
+            }
+            if holds { return v }
+        }
+        v = it.next
+    }
+    0
+}
+
+// Remember the result just computed from the latest scan.
+priv fn remember(w: Tables, mut c: Cache, block: u64, truth: bool) {
+    let live = c.x.live.len()
+    let uses = c.x.uses.len()
+    let next = w.blocks[2 * block + 1].load(.Acquire)
+    // Workers often start on the same block at once. Keep one result of those.
+    let scan = w.blocks[2 * block].load(.Acquire)
+    if next != c.head && recall(w, mut c, block, scan) != 0 { return }
+    let at = 0u32
+    let end = 0u32
+    if !c.x.edits.is_empty() {
+        // Different definitions often lead to the same text.
+        let v = next.to_u32()
+        while v != 0 {
+            let old = w.variants.rows[v.to_u64()]
+            if w.lists.rows[old.at.to_u64()..old.end.to_u64()] == c.x.edits.view_of() { at = old.at; end = old.end; break }
+            v = old.next
+        }
+        if v == 0 {
+            at = sh_list(w, mut c.x.r, c.x.edits)
+            end = at + c.x.edits.len().to_u32()
+        }
+    }
+    let key = sh_take(w, mut c.x.r, IN_LISTS, live + uses)
+    sh_set(w.lists.cells, key, c.x.live)
+    sh_set(w.lists.cells, key + live, c.x.uses)
+    let id = sh_take(w, mut c.x.r, IN_VARIANTS, 1)
+    let row = 8 * id
+    sh_set(w.variants.cells, row, [
+        next.to_u32(), key.to_u32(), live.to_u32(), (uses / 2).to_u32(), at, end, if truth { 1 } else { 0 }, c.x.r.worker,
+    ])
+    loop {
+        let (found, stored) = w.blocks[2 * block + 1].compare_exchange(next, (next & SEEN) | id, .AcqRel, .Acquire)
+        if stored { return }
+        next = found
+        if recall(w, mut c, block, scan) != 0 { return }
+        w.variants.cells[row].store(next.to_u32(), .Relaxed)
+    }
+}
+
+// Scan and expand a block. Returns whether c.x.out holds a changed text.
+priv fn evaluate(w: Tables, mut c: Cache, op: Op, path: u32, cond: bool, memo: bool) -> bool {
+    let text: view str = w.text[op.at.to_u64()..op.end.to_u64()]
+    let names = 2 * op.arg.to_u64()
+    let fresh = memo && w.blocks[names].load(.Acquire) == 0
+    c.head = w.blocks[names + 1].load(.Acquire)
+    c.x.edits.clear()
+    c.names.clear()
+    mx_scan(w, mut c.x, text, cond, fresh, mut c.names)
+    if fresh {
+        let raw = cond || text.contains("_Pragma") || has_operator(text)
+        let at = sh_list(w, mut c.x.r, c.names)
+        let scan = (at.to_u64() << 32) | (c.names.len() << 2) | (if raw { RAW } else { 0 }) | SCANNED
+        // All workers find the same names in the same order.
+        w.blocks[names].store(scan, .Release)
+    }
+    if c.x.hits.is_empty() { return false }
+    let jumps: [u32] = []
+    if !cond && op.next != 0 {
+        let at = op.next.to_u64()
+        jumps = w.lists.rows[at + 1..at + 1 + w.lists.rows[at].to_u64()]
+    }
+    mx_run(w, mut c.x, text, mx_word(w, path), op.line.to_u64(), jumps, memo && !cond)
+}
+
+priv fn condition(w: Tables, mut c: Cache, mut u: Unit, pc: u64, place: u32) -> bool needs { std.sys.Fs, Socket } {
+    let op = w.ops.rows[pc]
+    if op.kind is .Ifdef | .Elifdef { return mx_live(c.x, op.arg) != 0 }
+    if op.kind is .Ifndef | .Elifndef { return mx_live(c.x, op.arg) == 0 }
+    let block = op.arg.to_u64()
+    if c.memo {
+        let scan = w.blocks[2 * block].load(.Acquire)
+        let known = if scan != 0 { recall(w, mut c, block, scan) } else { 0 }
+        if known != 0 {
+            let it = w.variants.rows[known.to_u64()]
+            if it.owner != c.x.r.worker { c.peers[1] += 1 }
+            return it.truth
+        }
+    }
+    let path = w.places.rows[place.to_u64()].path
+    let counter = c.x.counter
+    let query = w.sources.rows[w.means[path.to_u64()].load(.Acquire).to_u64()].spelling != path
+    let changed = evaluate(w, mut c, op, path, true, c.memo)
+    let raw = if changed { c.x.out.clone() } else { op_text(w, op).to_owned() }
+    let value = features(w, mut c, u, move raw, place, mut query)
+    let number = eval_if(value) catch { std.Malformed { .. } => {
+        let kind = if op.kind is .If { "if" } else { "elif" }
+        issue(mut u, "${mx_word(w, path)}:${op.line}: #$kind ${op_text(w, op)} => $value")
+        return false
+    } }
+    if c.memo && !query && counter == c.x.counter { remember(w, mut c, block, number != 0) }
+    number != 0
+}
+
+// Output text[from..to] with the replacements at..end.
+priv fn replay(w: Tables, mut c: Cache, from: u64, to: u64, at: u64, end: u64) {
+    let last = from
+    let k = at
+    while k < end {
+        c.out.push_str(w.text[last..from + w.lists.rows[k].to_u64()])
+        c.out.push_str(mx_word(w, w.lists.rows[k + 2]))
+        last = from + w.lists.rows[k + 1].to_u64()
+        k += 3
+    }
+    c.out.push_str(w.text[last..to])
+}
+
+priv fn emit(w: Tables, mut c: Cache, mut u: Unit, op: Op, place: u32, alias: bool) needs { std.sys.Fs, Socket } {
+    let from = op.at.to_u64()
+    let to = op.end.to_u64()
+    let memo = c.memo && !alias
+    let block = op.arg.to_u64()
+    let scan = if memo { w.blocks[2 * block].load(.Acquire) } else { 0 }
+    if scan != 0 {
+        let known = recall(w, mut c, block, scan)
+        let plain = c.x.live.is_empty() && scan & RAW == 0
+        if known != 0 || plain {
+            let before = c.out.len()
+            let it = w.variants.rows[known.to_u64()]
+            if !c.fingerprint { replay(w, mut c, from, to, it.at.to_u64(), it.end.to_u64()) }
+            if known != 0 || !first_copy(w, block) {
+                u.hits += 1
+                u.saved += c.out.len() - before
+                if known != 0 && it.owner != c.x.r.worker { c.peers[1] += 1 }
+            } else { u.misses += 1 }
+            return
+        }
+    }
+    let path = w.places.rows[place.to_u64()].path
+    let counter = c.x.counter
+    let changed = evaluate(w, mut c, op, path, false, memo)
+    if changed && c.x.out.starts_with("\u{0}") {
+        issue(mut u, "${mx_word(w, path)}:${op.line}: expansion limit")
+        return
+    }
+    u.misses += 1
+    let query = false
+    let special = if changed { c.x.out.contains("_Pragma") || has_operator(c.x.out) }
+                  else { w.text[from..to].contains("_Pragma") || has_operator(w.text[from..to]) }
+    if special {
+        let s = if changed { c.x.out.clone() } else { w.text[from..to].clone() }
+        if s.contains("_Pragma") { s = pragmas(s) }
+        query = s.contains("__has_include")
+        if has_operator(s) { s = features(w, mut c, u, move s, place, mut query) }
+        c.x.edits.clear()
+        if memo && !query {
+            for v in [0u32, op.end - op.at, mx_intern(w, mut c.x.r, s, 0, s.len())] { c.x.edits.push(v) }
+        }
+        c.x.out = s
+        changed = true
+    }
+    if !c.fingerprint {
+        if changed { c.out.push_str(c.x.out) } else { c.out.push_str(w.text[from..to]) }
+    }
+    if !memo { return }
+    if c.x.live.is_empty() && !special { let _first = first_copy(w, block) }
+    else if counter == c.x.counter && !query { remember(w, mut c, block, false) }
+}
+
+// Whether no worker has copied the block out before. That copy counts as a miss.
+@inline
+priv fn first_copy(w: Tables, block: u64) -> bool {
+    w.blocks[2 * block + 1].load(.Relaxed) & SEEN == 0 && w.blocks[2 * block + 1].fetch_or(SEEN, .Relaxed) & SEEN == 0
+}
+
+// The first op of the next branch to take, after the condition at pc failed.
+priv fn otherwise(w: Tables, mut c: Cache, mut u: Unit, first: u64, pc: u64, place: u32) -> u64 needs { std.sys.Fs, Socket } {
+    let i = pc
+    loop {
+        i = first + w.ops.rows[i].next.to_u64()
+        match w.ops.rows[i].kind {
+            .Elif | .Elifdef | .Elifndef => if condition(w, mut c, mut u, i, place) { return i + 1 },
+            .Unmatched | .Unterminated => return i,
+            _ => return i + 1,
+        }
+    }
+}
+
+priv fn marker(w: Tables, mut c: Cache, line: u64, path: u32, flag: str) {
+    c.out.push_str("# ")
+    c.out.push_u64(line)
+    c.out.push_str(" \"")
+    c.out.push_str(mx_word(w, path))
+    c.out.push_str(flag)
+}
+
+// Find the source of a place, and make cells for its includes.
+@inline(never)
+priv fn enter(w: Tables, mut c: Cache, mut u: Unit, place: u32, path: u32) -> u32 needs { Socket, std.sys.Fs, Pool } {
+    let id = source_id(w, mut c, mut u, path)
+    if id == NONE { return NONE }
+    let source = w.sources.rows[id.to_u64()]
+    let cell = PLACE * place.to_u64()
+    if source.includes != 0 {
+        let kids = sh_take(w, mut c.x.r, IN_KIDS, source.includes.to_u64())
+        let _first = sh_first(w.places.cells[cell + KIDS], kids.to_u32())
+    }
+    w.places.cells[cell + GUARD].store(source.guard, .Relaxed)
+    w.places.cells[cell + SOURCE].store(id, .Release)
+    id
+}
+
+priv fn visit(w: Tables, mut c: Cache, mut u: Unit, place: u32, depth: u64) needs { Socket, std.sys.Fs, Pool } {
+    let cell = PLACE * place.to_u64()
+    let path = w.places.rows[place.to_u64()].path
+    if depth > 160 { issue(mut u, "include recursion: ${mx_word(w, path)}"); return }
+    let id = w.places.cells[cell + SOURCE].load(.Acquire)
+    if id != 0 { u.reused += 1 } else {
+        id = enter(w, mut c, mut u, place, path)
+        if id == NONE { return }
+    }
+    let source = w.sources.rows[id.to_u64()]
+    if c.fingerprint {
+        if source.volatile_time { issue(mut u, "volatile clock macro in ${mx_word(w, path)}"); return }
+        record(mut c.out, 'S', mx_word(w, path), source.digest)
+    }
+    if c.once[id.to_u64()] == c.request { return }
+    dependency(w, mut c, path)
+    let at = w.places.rows[place.to_u64()]
+    if mx_live(c.x, at.guard) != 0 { return }
+    if source.owner != c.x.r.worker { c.peers[0] += 1 }
+    // File transitions are part of the object key. sccache also reads these
+    // markers when assembling a direct-mode manifest.
+    if !c.fingerprint { marker(w, mut c, 1, path, if depth == 0 { "\"\n" } else { "\" 1\n" }) }
+    let alias = path != source.spelling
+    let first = source.first.to_u64()
+    let pc = first
+    let end = pc + source.count.to_u64()
+    while pc < end {
+        let op = w.ops.rows[pc]
+        match op.kind {
+            .Text => {
+                emit(w, mut c, mut u, op, place, alias)
+                if !c.fingerprint {
+                    c.out.push_byte(10)
+                    if c.out.len() >= PIECE { flush(mut c, mut u) }
+                }
+            },
+            .If | .Ifdef | .Ifndef => {
+                pc = if condition(w, mut c, mut u, pc, place) { pc + 1 } else { otherwise(w, mut c, mut u, first, pc, place) }
+                continue
+            },
+            // Reached from the end of the branch that was taken.
+            .Elif | .Elifdef | .Elifndef | .Else => {
+                pc = first + op.next.to_u64()
+                continue
+            },
+            .Define => mx_assign(mut c.x, op.next, op.arg),
+            .Undef => mx_assign(mut c.x, op.arg, 0),
+            .Include | .IncludeNext | .Import => {
+                let slot = at.kids.to_u64() + op.arg.to_u64()
+                let found = if op.arg != NONE { w.kids[slot].load(.Acquire) } else { 0 }
+                if found == 0 {
+                    let start = if op.kind is .IncludeNext { at.next.to_u64() } else { 0 }
+                    let spec = op_text(w, op).to_owned()
+                    if op.arg == NONE { spec = std.text.trim(expand(w, mut c.x, spec)) }
+                    found = locate(w, mut c, u.config, spec, path, start) + 1
+                    if op.arg != NONE { w.kids[slot].store(found, .Release) }
+                    if found == 1 { issue(mut u, "${mx_word(w, path)}:${op.line}: cannot find $spec") }
+                } else if found == 1 {
+                    issue(mut u, "${mx_word(w, path)}:${op.line}: cannot find ${op_text(w, op)}")
+                }
+                let before = u.sent + c.out.len()
+                if found != 1 {
+                    let target = w.places.rows[(found - 1).to_u64()].path
+                    if !(op.kind is .Import) { visit(w, mut c, mut u, found - 1, depth + 1) } else {
+                        if c.seen[target.to_u64()] != c.request { visit(w, mut c, mut u, found - 1, depth + 1) }
+                        let imported = source_id(w, mut c, mut u, target)
+                        if imported != NONE { c.once[imported.to_u64()] = c.request }
+                    }
+                }
+                if !c.fingerprint && before != u.sent + c.out.len() { marker(w, mut c, op.line.to_u64() + 1, path, "\" 2\n") }
+            },
+            .Once => c.once[id.to_u64()] = c.request,
+            .Pragma => if !c.fingerprint { c.out.push_str(op_text(w, op)) },
+            .Error => issue(mut u, "${mx_word(w, path)}:${op.line}: ${op_text(w, op)}"),
+            .Unmatched => {
+                issue(mut u, "${mx_word(w, path)}:${op.line}: ${op_text(w, op)}")
+                return
+            },
+            .Unterminated => issue(mut u, "${mx_word(w, path)}: unterminated condition"),
+            .Endif | .Skip => {},
+        }
+        pc += 1
+    }
+}
+
+// Interpret one set of driver flags. Returns NONE if they are incomplete.
+priv fn configure(w: Tables, mut c: Cache, args: Vec<str>) -> u32 {
+    let id = sh_take(w, mut c.x.r, IN_CONFIGS, 1).to_u32()
+    let dirs: Vec<str> = []
+    let after: Vec<str> = []
+    let forced: Vec<str> = []
+    let cpp = args.contains("c++") || args.contains("c++-header")
+    let sysroot = ""
+    let target = Map.with_capacity<str, str>(600)
+    target_defs(mut target, args)
+    target.for_each { name, value => mx_set(w, mut c.x, name, value) }
+    // These operators are visible to #ifdef but must survive macro expansion.
+    for name in ["__has_include_next", "__has_include", "__has_cpp_attribute", "__has_c_attribute",
+        "__has_builtin", "__has_constexpr_builtin", "__has_attribute", "__has_feature", "__has_extension",
+        "__has_declspec_attribute", "__has_warning", "__is_identifier", "__LINE__", "__FILE__", "__COUNTER__"] {
+        if (cpp && name == "__has_c_attribute") || (!cpp && name == "__has_cpp_attribute") { continue }
+        mx_set(w, mut c.x, name, name)
+    }
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "-MF" || a == "-MT" { i += 1; continue }
+        if a.starts_with("-I") { dirs.push(a[2..a.len()].clone()) }
+        if a == "-isystem" { dirs.push(args[i].clone()) }
+        if a == "-idirafter" { after.push(args[i].clone()) }
+        if a == "--sysroot" { sysroot = args[i].clone() }
+        if a == "-include" {
+            let j = if args[i] == "-Xclang" { i + 1 } else { i }
+            if j >= args.len() { return NONE }
+            if args.contains("-include-pch") && args[j].ends_with(".hxx") {
+                forced.push("${args[j]}.cxx")
+            }
+            forced.push(args[j].clone())
+        }
+        if a.starts_with("-D") {
+            let eq = std.text.find(a, "=") ?? a.len()
+            let val = if eq < a.len() { a[eq + 1..a.len()].clone() } else { "1" }
+            define(w, mut c.x, "${a[2..eq]} $val")
+        }
+        if a.starts_with("-U") { mx_unset(w, mut c.x, a[2..a.len()]) }
+    }
+    if sysroot.is_empty() { return NONE }
+    if cpp { dirs.push("$sysroot/usr/include/c++/v1") }
+    dirs.push(std.path.normalize("$sysroot/../lib/clang/18/include"))
+    dirs.push("$sysroot/usr/include/aarch64-linux-android")
+    dirs.push("$sysroot/usr/include")
+    for d in move after { dirs.push(d) }
+    let list = Vec.new<u32>()
+    for d in dirs { list.push(path_id(w, mut c, d)) }
+    let forced_at = list.len().to_u32()
+    for path in forced {
+        list.push(place_at(w, mut c, id, path, 0))
+    }
+    let defs_at = list.len().to_u32()
+    for word in 1..sh_used(w, IN_WORDS) {
+        let live = c.x.defs[word]
+        if live != 0 { list.push(word.to_u32()); list.push(live) }
+    }
+    let at = sh_list(w, mut c.x.r, list)
+    let end = at + list.len().to_u32()
+    sh_set(w.configs.cells, 5 * id.to_u64(), [at, at + forced_at, at + defs_at, end, if cpp { 1 } else { 0 }])
+    id
+}
+
+// Like a compiler, replace the contents in place without syncing the disk.
+priv fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let done = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+priv fn run(w: Tables, mut c: Cache, args: Vec<str>, out: i32, err: i32, trace: bool) -> i32 needs { Socket, Pool, std.sys.Fs, std.sys.Stdio } {
+    let t = std.perf.now_ns()
+    if args.is_empty() { return 64 }
+    let last = args.len() - 1
+    c.fingerprint = args[0] == "--pulse-fp-v1"
+    c.out.clear()
+    if c.fingerprint {
+        if last < 2 || !args.contains("-MD") || !args[last].starts_with("/") { return 64 }
+        if !binary(w, mut c, "/proc/self/exe") || !binary(w, mut c, args[1]) { return 74 }
+    }
+    let dep = ""
+    let target = ""
+    let flags = ""
+    let i: u64 = 0
+    while i < last {
+        let a = args[i]
+        i += 1
+        if a == "-MF" { dep = args[i].clone(); i += 1; continue }
+        if a == "-MT" { target = args[i].clone(); i += 1; continue }
+        if c.fingerprint && a == "-include-pch" {
+            let j = if args[i] == "-Xclang" { i + 1 } else { i }
+            if j >= last || !binary(w, mut c, args[j]) { return 74 }
+        }
+        flags.push(a)
+        flags.push("\u{0}")
+    }
+    if c.fingerprint {
+        let digest = [0u32, 0, 0, 0]
+        Pool.hash(flags, mut digest)
+        record(mut c.out, 'A', args[last], digest)
+    }
+    // The source only matters to the flags as their operand or by its suffix.
+    if flags.ends_with("-include\u{0}") || flags.ends_with("-Xclang\u{0}") { flags.push(args[last]) }
+    let dot = std.text.rfind(args[last], ".") ?? args[last].len()
+    flags.push(args[last][dot..args[last].len()])
+    c.request += 1
+    c.x.counter = 0
+    // A word that a worker has met is below the count of all words.
+    std.slice.fill(mut c.x.defs.items.slice_mut(0, sh_used(w, IN_WORDS)), 0)
+    let key = "\u{2}$flags"
+    let word = mx_intern(w, mut c.x.r, key, 0, key.len()).to_u64()
+    let config = w.means[word].load(.Acquire)
+    if config == 0 {
+        // Its definitions are the same whichever worker makes them first.
+        let made = configure(w, mut c, args)
+        if made == NONE { return 64 }
+        config = sh_first(w.means[word], made)
+    } else {
+        let g = w.configs.rows[config.to_u64()]
+        let k = g.defs.to_u64()
+        while k < g.end.to_u64() {
+            mx_assign(mut c.x, w.lists.rows[k], w.lists.rows[k + 1])
+            k += 2
+        }
+    }
+    let g = w.configs.rows[config.to_u64()]
+    mx_assign(mut c.x, MX_CPP, if g.cpp { 1 } else { 0 })
+    if args.contains("-MD") && (dep.is_empty() || target.is_empty()) { return 64 }
+    let u = Unit { config, out, err }
+    c.deps.clear()
+    c.deps.push_str(target)
+    c.deps.push_byte(':')
+    for k in g.forced..g.defs { visit(w, mut c, mut u, w.lists.rows[k.to_u64()], 0) }
+    let main = place_at(w, mut c, config, args[last], 0)
+    visit(w, mut c, mut u, main, 0)
+    c.deps.push_byte(10)
+    let status: i32 = if u.errors == 0 { 0 } else { 1 }
+    if c.fingerprint {
+        if status != 0 { return status }
+        let digest = [0u32, 0, 0, 0]
+        Pool.hash(c.out, mut digest)
+        c.out.clear()
+        let hex = "0123456789abcdef"
+        for d in digest {
+            for j in 0u32..8 { c.out.push_byte(hex.byte(((d >> (4 * j)) & 15).to_u64())) }
+        }
+    }
+    if !dep.is_empty() { write_file(dep, c.deps) catch { std.sys.IoError { .. } => { return 74 } } }
+    flush(mut c, mut u)
+    if u.broken { return 74 }
+    if trace {
+        let ns = std.perf.now_ns() - t
+        std.sys.Stdio.write_out("$status $ns ${u.loaded} ${u.reused} ${u.hits} ${u.misses} ${u.saved} ${u.sent} ${u.errors}\n") catch { std.sys.IoError { .. } => { return 74 } }
+    }
+    status
+}
+
+priv fn serve(listener: i32) -> u8 needs { Socket, Pool, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = std.os.env("PP_MODE") ?? "memo"
+    let shared = std.num.parse_i32(std.os.env("PP_SHARE") ?? "-1") ?? 0
+    if shared >= 0 && shared < 3 { return 64 }
+    if mode == "cold" { shared = -1 }
+    let (tables, rooms) = sh_open(shared)
+    let cache = new_cache(mode == "memo", move rooms)
+    let buf = Vec.zeroed_u8(131072)
+    let streams = Vec.filled<i32>(2,-1)
+    std.sys.Stdio.write_out("ready\n")?
+    loop {
+        let fd = Socket.accept(listener, 0, 0)
+        if fd < 0 { break }
+        let n = Socket.receive(fd, mut buf, mut streams)
+        if n <= 0 { let _bad = Socket.close(fd); break }
+        let packet = buf.to_str_range(0,n.to_u64()) ?? ""
+        let args = std.text.split(packet,"\u{0}")
+        if mode == "cold" || full(tables) {
+            // The other workers may still need the shared tables. Their memory
+            // is freed when the last worker has left them.
+            let base = cache.x.r.base
+            let bytes = cache.x.r.bytes
+            let held = cache.x.r.fd
+            let (fresh, own) = sh_open(-1)
+            tables = fresh
+            cache = new_cache(mode == "memo", move own)
+            let _rc = Pool.unmap(base, bytes)
+            if held >= 0 { let _shared = Socket.close(held) }
+        }
+        let status = run(tables, mut cache, args, streams[0], streams[1], true)
+        let _out = Socket.close(streams[0])
+        let _err = Socket.close(streams[1])
+        let _sent = Socket.reply(fd, status)
+        let _done = Socket.close(fd)
+    }
+    if (std.os.env("PP_PEERS") ?? "") == "1" {
+        std.sys.Stdio.eprintln("worker ${cache.x.r.worker}: peers supplied ${cache.peers[0]} sources, ${cache.peers[1]} results, ${cache.peers[2]} lookups")
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    provide { Socket, Pool, std.Unsafe } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--worker" {
+            let fd = std.num.parse_i32(std.os.env("PP_LISTEN") ?? "") ?? -1
+            if fd < 3 { return 64 }
+            return serve(fd)?
+        }
+        if !args.contains("-E") || !args.contains("--target=aarch64-none-linux-android24") { return 64 }
+        if !(std.os.env("PP_SOCKET") ?? "").is_empty() {
+            let status = Socket.send(std.text.join(args,"\u{0}"))
+            if status < 0 { return 70 }
+            return status.to_u8()
+        }
+        let (tables, rooms) = sh_open(-1)
+        let cache = new_cache(false, move rooms)
+        run(tables, mut cache, args, 1, 2, false).to_u8()
+    }
+}

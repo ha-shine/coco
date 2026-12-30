@@ -1,0 +1,1348 @@
+namespace bpp
+
+// Every token spelling is entered once and named by a number, which is the same
+// in all workers of a pool. Words 1..=128 are the one-character ASCII spellings,
+// so punctuation needs no hashing. Each worker has a flat table of the live
+// macros by word: a definition is a store, a lookup is a load.
+priv const MX_SPACE_WORD: u32 = 33
+priv const MX_HASH: u32 = 36
+priv const MX_OPEN: u32 = 41
+priv const MX_CLOSE: u32 = 42
+priv const MX_COMMA: u32 = 45
+priv const MX_ZERO: u32 = 49
+priv const MX_ONE: u32 = 50
+priv const MX_DEFINED: u32 = 129
+priv const MX_PASTE: u32 = 130
+priv const MX_VA_OPT: u32 = 131
+priv const MX_VA_ARGS: u32 = 132
+// Not a spelling: its slot in the macro table holds the language of the request.
+priv const MX_CPP: u32 = 133
+priv const MX_CONCEPTS: u32 = 134
+priv const MX_STRICT: u32 = 135
+priv const MX_NONE: u32 = 0xffffffff
+// Token lists from here on lie in Expander.extra, not in the shared tables.
+priv const MX_OWN: u32 = 0x80000000
+
+@derive(Copy)
+priv struct mx_token { word: u32, hide: u32 = 0 }
+
+// Each token carries the set of macro names which must not be replaced on
+// rescan. Share tails in a pool that is recycled after each top-level invocation.
+@derive(Copy)
+priv struct mx_hide { word: u32, parent: u32, size: u32 }
+
+@derive(Copy)
+priv struct mx_join { a: u32 = 0, b: u32 = 0, set: u32 = 0 }
+
+@derive(Copy)
+priv struct mx_arg { at: u32, end: u32, from: u32 = 0, to: u32 = 0, ready: bool = false }
+
+@derive(Copy)
+priv struct mx_call { args: u64, omitted: bool = false, close: u32 = 0 }
+
+@derive(Copy)
+priv struct mx_hit { at: u32, end: u32, word: u32 }
+
+// The stacks are shared by nested invocations. Each one restores the lengths it
+// found, so expansion allocates nothing once they have grown.
+priv struct Expander {
+    r: Rooms, defs: Vec<u32>, marks: Vec<u32>, extra: Vec<u32> = [],
+    pending: Vec<mx_token> = [], tokens: Vec<mx_token> = [], result: Vec<mx_token> = [],
+    args: Vec<mx_arg> = [], hides: Vec<mx_hide> = [], join: mx_join = mx_join {},
+    hits: Vec<mx_hit> = [], live: Vec<u32> = [], uses: Vec<u32> = [], run: u32 = 0,
+    out: str = "", edits: Vec<u32> = [], cond: bool = false, fuel: u64 = 0, floor: u64 = 0, line: u64 = 0, counter: u64 = 0,
+}
+
+priv fn mx_new(move r: Rooms) -> Expander {
+    Expander { r: move r, defs: Vec.filled<u32>(ROWS[IN_WORDS], 0), marks: Vec.filled<u32>(ROWS[IN_WORDS], 0) }
+}
+
+// Row 0 of each table means none. A worker can die in here, and then the next one
+// starts over. Each word takes a row even if it is known, so that it gets the
+// same number again.
+priv fn mx_words_new(w: Tables, mut r: Rooms) {
+    let _empty = mx_add_word(w, mut r, "", 0, 0, 0, 0, 0)
+    let ascii = ""
+    for c in 0u8..128 { ascii.push_byte(c) }
+    for i in 0u64..128 { mx_fixed(w, mut r, ascii, i, i + 1) }
+    let names = ["defined", "##", "__VA_OPT__", "__VA_ARGS__", "\u{0}c++", "__cpp_concepts", "__STRICT_ANSI__"]
+    for name in names { mx_fixed(w, mut r, name, 0, name.len()) }
+    for table in [IN_LISTS, IN_MACROS, IN_BODIES, IN_SOURCES, IN_BLOCKS, IN_VARIANTS, IN_PLACES, IN_LOOKUPS, IN_CONFIGS, IN_KIDS] {
+        let _none = sh_take(w, mut r, table, 1)
+    }
+}
+
+priv fn mx_fixed(w: Tables, mut r: Rooms, b: [u8], from: u64, to: u64) {
+    let (a, c) = mx_head(b, from, to - from)
+    let _word = mx_add_word(w, mut r, b, from, to, a, c, mx_hash(b, from, to, a, c))
+}
+
+@inline
+priv fn mx_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+@inline
+priv fn mx_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn mx_initial(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == 36 || c >= 128
+}
+
+@inline
+priv fn mx_skip(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && mx_space(b[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn mx_ident_end(b: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < b.len() && (mx_initial(b[i]) || mx_digit(b[i])) { i += 1 }
+    i
+}
+
+// The first 16 bytes of a word, followed by zeros. A window on MX_WINDOW masks
+// the bytes that belong to the word.
+priv const MX_WINDOW: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@inline
+priv fn mx_head(b: [u8], from: u64, n: u64) -> (u64, u64) {
+    if from + 16 > b.len() { return mx_head_end(b, from, n) }
+    let a = std.bytes.load_u64_le(b, from)
+    let c = std.bytes.load_u64_le(b, from + 8)
+    if n >= 16 { return (a, c) }
+    (a & std.bytes.load_u64_le(MX_WINDOW, 16 - n), c & std.bytes.load_u64_le(MX_WINDOW, 24 - n))
+}
+
+@inline(never)
+priv fn mx_head_end(b: [u8], from: u64, n: u64) -> (u64, u64) {
+    let a = 0u64
+    let c = 0u64
+    for i in 0..std.num.min(n, 8) { a = a | (b[from + i].to_u64() << (8 * i)) }
+    for i in 8..std.num.min(n, 16) { c = c | (b[from + i].to_u64() << (8 * (i - 8))) }
+    (a, c)
+}
+
+@inline
+@overflow(wrap)
+priv fn mx_fold(a: u64, b: u64) -> u64 { (a * b) ^ a.mul_hi(b) }
+
+@inline
+priv fn mx_hash(b: [u8], from: u64, to: u64, a: u64, c: u64) -> u32 {
+    let h = mx_fold(a ^ (to - from) ^ 0x9e3779b97f4a7c15, c ^ 0xd6e8feb86659fd93)
+    if to - from > 16 { h = mx_hash_rest(b, from + 16, to, h) }
+    (h ^ (h >> 32)).to_u32()
+}
+
+@inline(never)
+priv fn mx_hash_rest(b: [u8], from: u64, to: u64, start: u64) -> u64 {
+    let h = start
+    let i = from
+    while i + 8 < to {
+        h = mx_fold(h ^ std.bytes.load_u64_le(b, i), 0xa0761d6478bd642f)
+        i += 8
+    }
+    mx_fold(h ^ std.bytes.load_u64_le(b, to - 8), 0xe7037ed1a0b428db)
+}
+
+@inline
+priv fn mx_word(w: Tables, id: u32) -> view str from { w } {
+    let it = w.words.rows[id.to_u64()]
+    w.text[it.at.to_u64()..(it.at + it.len).to_u64()]
+}
+
+@inline
+priv fn mx_word_len(w: Tables, id: u32) -> u64 { w.words.rows[id.to_u64()].len.to_u64() }
+
+// The words lie in open-addressing tables of groups. A group is one cache line:
+// 12 tag bytes, 4 unused bytes and 12 slots. A tag is 0 while its slot is empty
+// and otherwise 7 bits of the hash. One comparison of all tags finds the
+// candidates in a group, and a candidate counts only if its spelling is equal. A
+// word can use the first four groups from the one its hash selects. When they
+// are full, it moves on to the next table. A slot never empties, so all workers
+// agree on where a word has to be.
+priv const MX_GROUP: u64 = 12
+priv const MX_TRIES: u64 = 4
+priv const MX_TABLES: [(u64, u64); 3] = [(0, 8192), (8192, 65536), (73728, 1048576)]
+priv const MX_GROUPS: u64 = 1122304
+
+@inline
+priv fn mx_tag(h: u32) -> u8 { (h >> 25).to_u8() | 128 }
+
+@inline(always)
+priv fn mx_same(w: Tables, id: u32, b: [u8], from: u64, to: u64, a: u64, c: u64) -> bool {
+    let i = id.to_u64()
+    if w.words.rows[i].a != a || w.words.rows[i].b != c || w.words.rows[i].len.to_u64() != to - from { return false }
+    to - from <= 16 || mx_same_rest(w, id, b, from, to)
+}
+
+@inline(never)
+priv fn mx_same_rest(w: Tables, id: u32, b: [u8], from: u64, to: u64) -> bool {
+    let known: [u8] = mx_word(w, id)
+    std.bytes.eq(known, b[from..to])
+}
+
+// Fill a row for a word and store its number in the first empty slot. Another
+// worker may have just entered the same word. Then its row counts.
+@inline(never)
+priv fn mx_add_word(w: Tables, mut r: Rooms, b: [u8], from: u64, to: u64, a: u64, c: u64, h: u32) -> u32 {
+    let at = sh_text(w, mut r, b[from..to])
+    let id = sh_take(w, mut r, IN_WORDS, 1)
+    let len = (to - from).to_u32()
+    sh_set(w.words.cells, 8 * id, [a.to_u32(), (a >> 32).to_u32(), c.to_u32(), (c >> 32).to_u32(), at, len, h, 0])
+    let kind: u8 = if from == to { 0 } else if mx_initial(b[from]) { 1 } else if mx_space(b[from]) { 2 } else { 0 }
+    w.kind_cells[id].store(kind, .Relaxed)
+    if from == to { return id.to_u32() }
+    for (first, size) in MX_TABLES {
+        for n in 0..MX_GROUP * MX_TRIES {
+            let group = first + ((h.to_u64() + n / MX_GROUP) & (size - 1))
+            let slot = 16 * group + 4 + n % MX_GROUP
+            let tag = 64 * group + n % MX_GROUP
+            let known = w.slots[slot].load(.Acquire)
+            if known == 0 {
+                let (found, stored) = w.slots[slot].compare_exchange(0, id.to_u32(), .AcqRel, .Acquire)
+                if stored {
+                    w.tag_cells[tag].store(mx_tag(h), .Release)
+                    return id.to_u32()
+                }
+                known = found
+            }
+            // If its worker died before it stored the tag, do that now.
+            if w.tag_cells[tag].load(.Relaxed) == 0 { w.tag_cells[tag].store(mx_tag(w.words.rows[known.to_u64()].hash), .Release) }
+            if w.words.rows[known.to_u64()].hash == h && mx_same(w, known, b, from, to, a, c) { return known }
+        }
+    }
+    // Every table is full here. The word limit prevents that.
+    assert false
+    0
+}
+
+@inline
+priv fn mx_intern(w: Tables, mut r: Rooms, t: str, from: u64, to: u64) -> u32 {
+    let b: [u8] = t
+    if to == from { return 0 }
+    if to - from == 1 && b[from] < 128 { return b[from].to_u32() + 1 }
+    mx_find(w, mut r, b, from, to)
+}
+
+@inline(never)
+priv fn mx_find(w: Tables, mut r: Rooms, b: [u8], from: u64, to: u64) -> u32 {
+    let (a, c) = mx_head(b, from, to - from)
+    let h = mx_hash(b, from, to, a, c)
+    let known = mx_probe(w, h.to_u64() & (MX_TABLES[0].1 - 1), h, b, from, to, a, c)
+    if known < MX_FULL { return known }
+    if known == MX_FULL {
+        known = mx_find_rest(w, h, b, from, to, a, c)
+        if known < MX_FULL { return known }
+    }
+    mx_add_word(w, mut r, b, from, to, a, c, h)
+}
+
+priv const MX_FULL: u32 = 0xfffffffe
+
+// Look for a word in one group. Returns MX_NONE if it cannot be in a later
+// group either, or MX_FULL if it can.
+//
+// Another worker may be writing these tags. If a tag is not there yet, the word
+// seems to be new. Then mx_add_word goes by the slots and finds it. No tag can
+// select a wrong word, since only an equal spelling counts.
+@inline(always)
+priv fn mx_probe(w: Tables, group: u64, h: u32, b: [u8], from: u64, to: u64, a: u64, c: u64) -> u32 {
+    let tags = std.simd.u8x16.load(w.tags, 64 * group)
+    let found = (tags == std.simd.u8x16.splat(mx_tag(h))).bitmask()
+    while found != 0 {
+        let id = w.slots[16 * group + 4 + found.trailing_zeros().to_u64()].load(.Acquire)
+        if mx_same(w, id, b, from, to, a, c) { return id }
+        found = found & (found - 1)
+    }
+    if (tags == std.simd.u8x16.splat(0)).bitmask() & 4095 != 0 { MX_NONE } else { MX_FULL }
+}
+
+@inline(never)
+priv fn mx_find_rest(w: Tables, h: u32, b: [u8], from: u64, to: u64, a: u64, c: u64) -> u32 {
+    for (first, size) in MX_TABLES {
+        for k in 0..MX_TRIES {
+            let group = first + ((h.to_u64() + k) & (size - 1))
+            let known = mx_probe(w, group, h, b, from, to, a, c)
+            if known != MX_FULL { return known }
+        }
+    }
+    MX_NONE
+}
+
+@inline
+priv fn mx_live(x: Expander, word: u32) -> u32 { x.defs[word.to_u64()] }
+
+@inline
+priv fn mx_assign(mut x: Expander, word: u32, id: u32) { x.defs[word.to_u64()] = id }
+
+// A leading parenthesis makes a function macro only directly after the name in
+// a directive. Profile values such as "(1)" are always object-like.
+priv fn mx_macro_new(w: Tables, mut x: Expander, word: u32, value: str, func: bool) -> u32 {
+    let at = sh_text(w, mut x.r, value)
+    let id = sh_take(w, mut x.r, IN_MACROS, 1)
+    sh_set(w.macros.cells, 4 * id, [word, at, at + value.len().to_u32(), if func { 1 } else { 0 }])
+    id.to_u32()
+}
+
+/// Record a definition without making it live. Returns 0 if there is no name.
+priv fn mx_definition(w: Tables, mut x: Expander, spec: str) -> u32 {
+    let b: [u8] = spec
+    let start = mx_skip(b, 0)
+    if start == b.len() || !mx_initial(b[start]) { return 0 }
+    let end = mx_ident_end(b, start)
+    let word = mx_intern(w, mut x.r, spec, start, end)
+    let tail: view str = spec[end..b.len()]
+    if end < b.len() && b[end] == '(' { return mx_macro_new(w, mut x, word, tail.trim_end_view(), true) }
+    mx_macro_new(w, mut x, word, tail.trim_view(), false)
+}
+
+// Command-line and target macros recur in many configurations. Give equal ones
+// the same number, so that blocks which depend on them can be shared too.
+priv fn mx_share(w: Tables, mut x: Expander, id: u32) {
+    let m = w.macros.rows[id.to_u64()]
+    if m.word == 0 { return }
+    let key = "\u{1}${m.word} ${m.func} "
+    key.push(w.text[m.at.to_u64()..m.end.to_u64()])
+    let word = mx_intern(w, mut x.r, key, 0, key.len())
+    let known = sh_first(w.means[word.to_u64()], id)
+    mx_assign(mut x, m.word, known)
+}
+
+priv fn mx_set(w: Tables, mut x: Expander, name: str, value: str) {
+    let word = mx_intern(w, mut x.r, name, 0, name.len())
+    let id = mx_macro_new(w, mut x, word, value, false)
+    mx_share(w, mut x, id)
+}
+
+pub fn define(w: Tables, mut x: Expander, spec: str) {
+    let id = mx_definition(w, mut x, spec)
+    mx_share(w, mut x, id)
+}
+
+priv fn mx_unset(w: Tables, mut x: Expander, name: str) {
+    let word = mx_intern(w, mut x.r, name, 0, name.len())
+    mx_assign(mut x, word, 0)
+}
+
+// Keep C++ user-defined literal suffixes attached. Other names immediately
+// after a closing quote may be macros in C (e.g. format specifiers).
+priv fn mx_suffix(b: [u8], i: u64) -> u64 {
+    if i < b.len() && (b[i] == '_' || b[i] == 's') {
+        let end = mx_ident_end(b, i)
+        if b[i] == '_' || end == i + 1 || (end == i + 2 && b[i + 1] == 'v') { return end }
+    }
+    i
+}
+
+priv fn mx_literal(b: [u8], quote: u64, raw: bool) -> u64 {
+    let i = quote + 1
+    if raw {
+        while i < b.len() && i <= quote + 17 && b[i] != '(' { i += 1 }
+        if i < b.len() && b[i] == '(' {
+            let n = i - quote - 1
+            i += 1
+            while i + n + 1 < b.len() {
+                if b[i] == ')' && b[i + n + 1] == '"' {
+                    let j = 0u64
+                    while j < n && b[i + 1 + j] == b[quote + 1 + j] { j += 1 }
+                    if j == n { return mx_suffix(b, i + n + 2) }
+                }
+                i += 1
+            }
+            return b.len()
+        }
+        i = quote + 1
+    }
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == b[quote] { return mx_suffix(b, i) }
+        if c == '\n' { break }
+        if c == '\\' && i < b.len() { i += 1 }
+    }
+    i
+}
+
+priv fn mx_number(b: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == '+' || c == '-' {
+            let prev = b[i - 1]
+            if prev != 'e' && prev != 'E' && prev != 'p' && prev != 'P' { break }
+        } else if c == 39 {
+            if i + 1 == b.len() || !(mx_initial(b[i + 1]) || mx_digit(b[i + 1])) { break }
+        } else if c != '.' && !mx_digit(c) && !mx_initial(c) { break }
+        i += 1
+    }
+    i
+}
+
+// The end of a literal whose encoding prefix is b[start..end], or end.
+priv fn mx_prefixed(b: [u8], start: u64, end: u64) -> u64 {
+    let c = b[start]
+    let raw = b[end] == '"' && b[end - 1] == 'R'
+    let n = if raw { end - start - 1 } else { end - start }
+    if (raw && n == 0) || (n == 1 && (c == 'u' || c == 'U' || c == 'L')) ||
+        (n == 2 && c == 'u' && b[start + 1] == '8') {
+        return mx_literal(b, end, raw)
+    }
+    end
+}
+
+// Scan a complete preprocessing token (or a run of whitespace).
+@inline
+priv fn mx_end(b: [u8], start: u64) -> u64 {
+    let c = b[start]
+    let next = start + 1
+    if mx_initial(c) {
+        let i = mx_ident_end(b, start)
+        if i < b.len() && i - start <= 3 && (b[i] == '"' || b[i] == 39) { return mx_prefixed(b, start, i) }
+        return i
+    }
+    if mx_space(c) { return mx_skip(b, next) }
+    if c == '"' || c == 39 { return mx_literal(b, start, false) }
+    if mx_digit(c) || (c == '.' && next < b.len() && mx_digit(b[next])) { return mx_number(b, start) }
+    if c == '#' && next < b.len() && b[next] == '#' { return next + 1 }
+    next
+}
+
+priv fn mx_pair(a: u8, b: u8) -> bool {
+    match a {
+        '+' => b == '+' || b == '=',
+        '-' => b == '-' || b == '=' || b == '>',
+        '&' => b == '&' || b == '=',
+        '|' => b == '|' || b == '=',
+        '<' => b == '<' || b == '=' || b == ':' || b == '%',
+        '>' => b == '>' || b == '=',
+        '%' => b == '=' || b == '>' || b == ':',
+        ':' => b == ':' || b == '>',
+        '.' => b == '*',
+        '#' => b == '#',
+        '*' | '/' | '^' | '!' | '=' => b == '=',
+        _ => false,
+    }
+}
+
+// The outer scan can skip punctuation a byte at a time. In replacement
+// lists keep operators whole, since only ## may create a new token.
+priv fn mx_token_end(b: [u8], i: u64) -> u64 {
+    let end = mx_end(b, i)
+    if end != i + 1 || end == b.len() { return end }
+    let a = b[i]
+    let c = b[end]
+    if end + 1 < b.len() {
+        let d = b[end + 1]
+        // C++ lexes <::T as < :: T, not the <: digraph followed by :.
+        if a == '<' && c == ':' && d == ':' &&
+            (end + 2 == b.len() || (b[end + 2] != ':' && b[end + 2] != '>')) { return end }
+        if (a == '.' && c == '.' && d == '.') || (a == '-' && c == '>' && d == '*') ||
+            (a == '<' && c == '=' && d == '>') || ((a == '<' || a == '>') && c == a && d == '=') {
+            return end + 2
+        }
+    }
+    if mx_pair(a, c) { end + 1 } else { end }
+}
+
+priv fn mx_numeric_tail(b: [u8]) -> bool {
+    let i = b.len()
+    while i > 0 && (mx_initial(b[i - 1]) || mx_digit(b[i - 1]) || b[i - 1] == '.') { i -= 1 }
+    i < b.len() && (mx_digit(b[i]) || (b[i] == '.' && i + 1 < b.len() && mx_digit(b[i + 1])))
+}
+
+priv fn mx_write(mut out: str, s: str) {
+    if s.is_empty() { return }
+    let done: [u8] = out
+    if done.len() != 0 {
+        let a = done[done.len() - 1]
+        let b = s.byte(0)
+        if ((mx_initial(a) || mx_digit(a)) && (mx_initial(b) || mx_digit(b) || b == '"' || b == 39)) ||
+            ((a == '"' || a == 39) && mx_initial(b)) || (a == '.' && (b == '.' || mx_digit(b))) ||
+            (a == '/' && (b == '*' || b == '/')) || (b == '*' && out.ends_with("->")) ||
+            (b == '>' && out.ends_with("<=")) ||
+            ((b == '.' || (a == '.' && mx_initial(b)) || ((a == 'e' || a == 'E' || a == 'P' || a == 'p') &&
+                (b == '+' || b == '-'))) && mx_numeric_tail(out)) ||
+            mx_pair(a, b) {
+            out.push(" ")
+        }
+    }
+    out.push(s)
+}
+
+@inline
+priv fn mx_blank(w: Tables, x: Expander, word: u32) -> bool { w.kinds[word.to_u64()] == 2 }
+
+@inline
+priv fn mx_named(w: Tables, x: Expander, word: u32) -> bool { w.kinds[word.to_u64()] == 1 }
+
+priv fn mx_spend(mut x: Expander, n: u64) -> bool {
+    if x.fuel <= x.floor + n {
+        x.fuel = 0
+        return false
+    }
+    x.fuel -= n
+    true
+}
+
+priv fn mx_hidden(x: Expander, hide: u32, word: u32) -> bool {
+    let h = hide
+    while h != 0 {
+        let link = x.hides[h.to_u64() - 1]
+        if link.word == word { return true }
+        h = link.parent
+    }
+    false
+}
+
+priv fn mx_add(mut x: Expander, parent: u32, word: u32) -> u32 {
+    if !mx_spend(mut x, 16) { return parent }
+    let size = if parent == 0 { 1u32 } else { x.hides[parent.to_u64() - 1].size + 1 }
+    if size > 512 {
+        x.fuel = 0
+        return parent
+    }
+    x.hides.push(mx_hide { word, parent, size })
+    x.hides.len().to_u32()
+}
+
+// Whether b is a tail of a. A set is always newer than its tails.
+priv fn mx_extends(x: Expander, a: u32, b: u32) -> bool {
+    let h = a
+    while h > b { h = x.hides[h.to_u64() - 1].parent }
+    h == b
+}
+
+priv fn mx_union(mut x: Expander, a: u32, b: u32) -> u32 {
+    if a == 0 || a == b { return b }
+    // Neighbouring tokens usually carry the same sets.
+    if x.join.a == a && x.join.b == b { return x.join.set }
+    if mx_extends(x, b, a) { return b }
+    if mx_extends(x, a, b) { return a }
+    let h = a
+    let result = b
+    while h != 0 && h != b {
+        let link = x.hides[h.to_u64() - 1]
+        if !mx_hidden(x, result, link.word) { result = mx_add(mut x, result, link.word) }
+        h = link.parent
+    }
+    x.join = mx_join { a, b, set: result }
+    result
+}
+
+priv fn mx_intersection(mut x: Expander, a: u32, b: u32) -> u32 {
+    if a == b || a == 0 || b == 0 { return if a == b { a } else { 0 } }
+    if mx_extends(x, a, b) { return b }
+    if mx_extends(x, b, a) { return a }
+    let h = a
+    let result = 0u32
+    while h != 0 {
+        let link = x.hides[h.to_u64() - 1]
+        if mx_hidden(x, b, link.word) { result = mx_add(mut x, result, link.word) }
+        h = link.parent
+    }
+    result
+}
+
+// Remember which macros an expansion consulted, including absent ones. The
+// words of the block itself are marked before it runs.
+@inline
+priv fn mx_consult(mut x: Expander, word: u32) {
+    let i = word.to_u64()
+    if x.marks[i] != x.run {
+        x.marks[i] = x.run
+        x.uses.push(word)
+        x.uses.push(x.defs[i])
+    }
+}
+
+// Replacement tokens are a stack in front of the not-yet-scanned source.
+// A lookahead cursor lets a function call span both without consuming
+// anything when a name is not followed by a complete invocation. Entries
+// below base belong to an enclosing invocation.
+@derive(Copy)
+priv struct mx_cursor { left: u64, at: u64 }
+
+priv fn mx_next(w: Tables, mut x: Expander, text: str, base: u64, mut cursor: mx_cursor) -> mx_token {
+    if cursor.left > base {
+        cursor.left -= 1
+        return x.pending[cursor.left]
+    }
+    let i = cursor.at
+    if i == text.len() { return mx_token { word: 0 } }
+    cursor.at = mx_token_end(text, i)
+    mx_token { word: mx_intern(w, mut x.r, text, i, cursor.at) }
+}
+
+priv fn mx_nonblank(w: Tables, mut x: Expander, text: str, base: u64, mut cursor: mx_cursor) -> mx_token {
+    let tok = mx_next(w, mut x, text, base, mut cursor)
+    while mx_blank(w, x, tok.word) { tok = mx_next(w, mut x, text, base, mut cursor) }
+    tok
+}
+
+priv fn mx_is_defined(w: Tables, mut x: Expander, text: str, mut at: u64, base: u64) -> bool {
+    let cursor = mx_cursor { left: x.pending.len(), at }
+    let t = mx_nonblank(w, mut x, text, base, mut cursor)
+    let paren = t.word == MX_OPEN
+    if paren { t = mx_nonblank(w, mut x, text, base, mut cursor) }
+    if !mx_named(w, x, t.word) { return false }
+    if paren && mx_nonblank(w, mut x, text, base, mut cursor).word != MX_CLOSE { return false }
+    x.pending.truncate(cursor.left)
+    at = cursor.at
+    mx_consult(mut x, t.word)
+    x.pending.push(mx_token { word: if mx_live(x, t.word) != 0 { MX_ONE } else { MX_ZERO } })
+    true
+}
+
+priv fn mx_params(w: Tables, b: [u8], value: str, mut x: Expander, mut body: mx_body, mut list: Vec<u32>) -> u64 {
+    let i = mx_skip(b, 1)
+    while i < b.len() && b[i] != ')' {
+        let start = i
+        if mx_initial(b[i]) { i = mx_ident_end(b, i) }
+        let name = if i == start { MX_VA_ARGS } else { mx_intern(w, mut x.r, value, start, i) }
+        let given = i != start
+        i = mx_skip(b, i)
+        if i + 3 <= b.len() && b[i] == '.' && b[i + 1] == '.' && b[i + 2] == '.' {
+            body.variadic = true
+            given = true
+            i = mx_skip(b, i + 3)
+        }
+        if !given || i == b.len() { return b.len() + 1 }
+        list.push(name)
+        body.params += 1
+        if b[i] == ')' { break }
+        if body.variadic || b[i] != ',' { return b.len() + 1 }
+        i = mx_skip(b, i + 1)
+    }
+    if i == b.len() { return b.len() + 1 }
+    mx_skip(b, i + 1)
+}
+
+@inline
+priv fn mx_bit(on: bool, at: u32) -> u32 { if on { 1u32 << at } else { 0 } }
+
+priv fn mx_parse(w: Tables, mut x: Expander, id: u32) -> mx_body {
+    let m = w.macros.rows[id.to_u64()]
+    let value = w.text[m.at.to_u64()..m.end.to_u64()].clone()
+    let b: [u8] = value
+    let body = mx_body { func: m.func, size: b.len().to_u32() + (if m.func { 1 } else { 0 }) }
+    if !m.func {
+        body.special = match value { "__LINE__" => 1, "__FILE__" => 2, "__COUNTER__" => 3, _ => 0 }
+    }
+    let list = Vec.new<u32>()
+    let i = if m.func { mx_params(w, b, value, mut x, mut body, mut list) } else { 0 }
+    body.bad = i > b.len()
+    let params = list.len()
+    if !body.bad {
+        let tail: view str = value[i..b.len()]
+        body.paste = tail.contains("##")
+        body.optional = body.variadic && tail.contains("__VA_OPT__")
+        while i < b.len() {
+            let end = mx_token_end(b, i)
+            let word = mx_intern(w, mut x.r, value, i, end)
+            let param = MX_NONE
+            for k in 0..params { if list[k] == word { param = k.to_u32(); break } }
+            list.push(word)
+            list.push(param)
+            body.count += 1
+            i = end
+        }
+        // A lone token has nothing to paste, even if it is ## itself.
+        if body.count == 1 { body.paste = false }
+    }
+    body.at = sh_list(w, mut x.r, list) + params.to_u32()
+    let row = sh_take(w, mut x.r, IN_BODIES, 1)
+    sh_set(w.bodies.cells, 6 * row, [
+        body.at, body.count, body.params, body.size,
+        body.special.to_u32() | mx_bit(body.func, 8) | mx_bit(body.variadic, 16) | mx_bit(body.bad, 24),
+        mx_bit(body.paste, 0) | mx_bit(body.optional, 8),
+    ])
+    let _first = sh_first(w.body_of[id.to_u64()], row.to_u32())
+    body
+}
+
+@inline
+priv fn mx_body_of(w: Tables, mut x: Expander, id: u32) -> mx_body {
+    let i = w.body_of[id.to_u64()].load(.Acquire)
+    if i != 0 { w.bodies.rows[i.to_u64()] } else { mx_parse(w, mut x, id) }
+}
+
+// Entry i of a token list.
+@inline
+priv fn mx_entry(w: Tables, x: Expander, i: u32) -> u32 {
+    if i < MX_OWN { w.lists.rows[i.to_u64()] } else { x.extra[(i - MX_OWN).to_u64()] }
+}
+
+priv fn mx_rtrim(kinds: [u8], mut tokens: Vec<mx_token>, base: u64) {
+    let n = tokens.len()
+    while n > base && kinds[tokens[n - 1].word.to_u64()] == 2 { n -= 1 }
+    tokens.truncate(n)
+}
+
+priv fn mx_arguments(w: Tables, mut x: Expander, text: str, mut at: u64, base: u64, body: mx_body, mut call: mx_call) -> bool {
+    let cursor = mx_cursor { left: x.pending.len(), at }
+    if mx_nonblank(w, mut x, text, base, mut cursor).word != MX_OPEN || body.bad { return false }
+    let n = body.params.to_u64()
+    let arg = 0u64
+    let depth = 0u64
+    let start = x.tokens.len()
+    while true {
+        let t = mx_next(w, mut x, text, base, mut cursor)
+        if t.word == 0 || !mx_spend(mut x, mx_word_len(w, t.word) + 2) { return false }
+        let close = t.word == MX_CLOSE && depth == 0
+        if n == 0 && !close {
+            if mx_blank(w, x, t.word) { continue }
+            return false
+        }
+        if close || (t.word == MX_COMMA && depth == 0 && !(body.variadic && arg + 1 == n)) {
+            if arg < n {
+                mx_rtrim(w.kinds, mut x.tokens, start)
+                x.args.push(mx_arg { at: start.to_u32(), end: x.tokens.len().to_u32() })
+                start = x.tokens.len()
+            }
+            if !close {
+                arg += 1
+                if arg == n { return false }
+                continue
+            }
+            if body.variadic {
+                if arg + 2 < n { return false }
+                let first = x.args[call.args]
+                call.omitted = arg + 1 < n || (n == 1 && first.at == first.end)
+                if arg + 1 < n { x.args.push(mx_arg { at: start.to_u32(), end: start.to_u32() }) }
+            } else if arg + 1 < n { return false }
+            call.close = t.hide
+            x.pending.truncate(cursor.left)
+            if cursor.at > at { x.line += std.bytes.count_byte(text[at..cursor.at], '\n') }
+            at = cursor.at
+            return true
+        }
+        if t.word == MX_OPEN { depth += 1 }
+        if t.word == MX_CLOSE { depth -= 1 }
+        if !mx_blank(w, x, t.word) || x.tokens.len() > start { x.tokens.push(t) }
+    }
+    false
+}
+
+priv fn mx_stringify(w: Tables, mut x: Expander, arg: mx_arg) -> u32 {
+    let out = "\""
+    let space = false
+    for k in arg.at.to_u64()..arg.end.to_u64() {
+        let word = x.tokens[k].word
+        if mx_blank(w, x, word) {
+            space = out.len() > 1
+            continue
+        }
+        if space { out.push(" ") }
+        space = false
+        let s: view str = mx_word(w, word)
+        let b: [u8] = s
+        let start = 0u64
+        for i in 0..b.len() {
+            let c = b[i]
+            if c == '"' || c == '\\' || c == '\n' {
+                out.push(s[start..i])
+                out.push(if c == '\n' { "\\n" } else if c == '"' { "\\\"" } else { "\\\\" })
+                start = i + 1
+            }
+        }
+        out.push(s[start..b.len()])
+    }
+    out.push("\"")
+    mx_intern(w, mut x.r, out, 0, out.len())
+}
+
+// Arguments next to # or ## keep their spelling. Other occurrences share
+// one prescan, without disabling the macro whose arguments these are.
+priv fn mx_prescan(w: Tables, mut x: Expander, file: str, index: u64, depth: u64) {
+    let arg = x.args[index]
+    if arg.ready { return }
+    x.args[index].ready = true
+    if depth >= 96 {
+        x.fuel = 0
+        return
+    }
+    let base = x.pending.len()
+    let k = arg.end.to_u64()
+    while k > arg.at.to_u64() {
+        k -= 1
+        x.pending.push(x.tokens[k])
+    }
+    let first = x.tokens.len()
+    let at = 0u64
+    mx_rescan(w, mut x, "", mut at, file, base, depth + 1)
+    x.args[index].from = first.to_u32()
+    x.args[index].to = x.tokens.len().to_u32()
+}
+
+// Resolve __VA_OPT__ into a plain token list of this invocation.
+priv fn mx_optional(w: Tables, mut x: Expander, body: mx_body, present: bool) -> mx_body {
+    let n = body.count
+    let from = body.at
+    let out = Vec.new<u32>()
+    let i = 0u32
+    while i < n {
+        if mx_entry(w, x, from + 2 * i) == MX_VA_OPT {
+            let open = mx_after(w, x, body, i)
+            if open < n && mx_entry(w, x, from + 2 * open) == MX_OPEN {
+                let first = mx_after(w, x, body, open)
+                let j = first
+                let level = 1u64
+                while j < n {
+                    let word = mx_entry(w, x, from + 2 * j)
+                    if word == MX_OPEN { level += 1 }
+                    if word == MX_CLOSE { level -= 1 }
+                    if level == 0 { break }
+                    j += 1
+                }
+                if level == 0 {
+                    if present && j > first {
+                        for k in from + 2 * first..from + 2 * j { out.push(mx_entry(w, x, k)) }
+                        while out.len() > 0 && mx_blank(w, x, out[out.len() - 2]) { out.truncate(out.len() - 2) }
+                    } else {
+                        out.push(0)
+                        out.push(MX_NONE)
+                    }
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push(mx_entry(w, x, from + 2 * i))
+        out.push(mx_entry(w, x, from + 2 * i + 1))
+        i += 1
+    }
+    let result = body
+    result.at = MX_OWN + x.extra.len().to_u32()
+    result.count = (out.len() / 2).to_u32()
+    for v in out { x.extra.push(v) }
+    result
+}
+
+@inline
+priv fn mx_after(w: Tables, x: Expander, body: mx_body, i: u32) -> u32 {
+    let j = i + 1
+    while j < body.count && mx_blank(w, x, mx_entry(w, x, body.at + 2 * j)) { j += 1 }
+    j
+}
+
+// An empty paste operand is a placemarker, not permission to paste the
+// next unrelated token. Remove placemarkers only after all ## operations.
+priv fn mx_put(w: Tables, mut x: Expander, base: u64, token: mx_token, paste: bool) {
+    if !mx_spend(mut x, mx_word_len(w, token.word) + 4) { return }
+    let n = x.result.len()
+    if !paste || n == base {
+        x.result.push(token)
+        return
+    }
+    let last = x.result[n - 1]
+    if last.word == 0 {
+        x.result[n - 1] = token
+    } else if token.word != 0 {
+        let hide = mx_intersection(mut x, last.hide, token.hide)
+        let s = mx_word(w, last.word).to_owned()
+        s.push(mx_word(w, token.word))
+        x.result[n - 1] = mx_token { word: mx_intern(w, mut x.r, s, 0, s.len()), hide }
+    }
+}
+
+priv fn mx_substitute(w: Tables, mut x: Expander, file: str, body: mx_body, call: mx_call, depth: u64) {
+    let base = x.result.len()
+    let n = body.count
+    let from = body.at
+    let paste = false
+    let i = 0u32
+    while i < n && x.fuel != 0 {
+        let word = mx_entry(w, x, from + 2 * i)
+        let param = mx_entry(w, x, from + 2 * i + 1)
+        let next = mx_after(w, x, body, i)
+        if word == MX_PASTE {
+            mx_rtrim(w.kinds, mut x.result, base)
+            paste = true
+            i = next
+            continue
+        }
+        if word == MX_HASH && next < n {
+            let p = mx_entry(w, x, from + 2 * next + 1)
+            if p != MX_NONE {
+                let quoted = mx_stringify(w, mut x, x.args[call.args + p.to_u64()])
+                mx_put(w, mut x, base, mx_token { word: quoted }, paste)
+                paste = false
+                i = next + 1
+                continue
+            }
+        }
+        if param == MX_NONE {
+            mx_put(w, mut x, base, mx_token { word }, paste)
+        } else {
+            let end = x.result.len()
+            // GNU's comma-paste extension distinguishes omitted from empty.
+            if paste && body.variadic && param + 1 == body.params && end > base && x.result[end - 1].word == MX_COMMA {
+                if call.omitted { x.result.truncate(end - 1) }
+                paste = false
+            }
+            let raw = paste || (next < n && mx_entry(w, x, from + 2 * next) == MX_PASTE)
+            // A condition wrapper can use the same parameter as a name
+            // in defined(x) and as a value elsewhere in its replacement.
+            if x.cond && !raw {
+                let j = x.result.len()
+                while j > base && mx_blank(w, x, x.result[j - 1].word) { j -= 1 }
+                if j > base && x.result[j - 1].word == MX_OPEN {
+                    j -= 1
+                    while j > base && mx_blank(w, x, x.result[j - 1].word) { j -= 1 }
+                }
+                raw = j > base && x.result[j - 1].word == MX_DEFINED
+            }
+            let index = call.args + param.to_u64()
+            if !raw { mx_prescan(w, mut x, file, index, depth) }
+            let arg = x.args[index]
+            let first = if raw { arg.at } else { arg.from }
+            let last = if raw { arg.end } else { arg.to }
+            if raw && first == last { mx_put(w, mut x, base, mx_token { word: 0 }, paste) }
+            for k in first.to_u64()..last.to_u64() {
+                if x.fuel == 0 { break }
+                mx_put(w, mut x, base, x.tokens[k], paste)
+                paste = false
+            }
+        }
+        paste = false
+        i += 1
+    }
+    mx_rtrim(w.kinds, mut x.result, base)
+}
+
+priv fn mx_invoke(w: Tables, mut x: Expander, text: str, mut at: u64, file: str, base: u64, word: u32, hide: u32, body: mx_body, depth: u64) -> bool {
+    let call = mx_call { args: x.args.len() }
+    let kept = hide
+    if body.func {
+        if !mx_arguments(w, mut x, text, mut at, base, body, mut call) { return false }
+        kept = mx_intersection(mut x, hide, call.close)
+    }
+    if !mx_spend(mut x, body.size.to_u64() + 8) { return false }
+    if body.count == 0 { return true }
+    let set = mx_add(mut x, kept, word)
+    let list = body
+    if body.optional {
+        let last = call.args + body.params.to_u64() - 1
+        mx_prescan(w, mut x, file, last, depth)
+        list = mx_optional(w, mut x, body, x.args[last].from != x.args[last].to)
+    }
+    if body.func || body.paste {
+        let first = x.result.len()
+        mx_substitute(w, mut x, file, list, call, depth)
+        let k = x.result.len()
+        while k > first {
+            k -= 1
+            let t = x.result[k]
+            if t.word == 0 { continue }
+            t.hide = mx_union(mut x, t.hide, set)
+            x.pending.push(t)
+        }
+        x.result.truncate(first)
+    } else {
+        let k = body.at + 2 * body.count
+        while k > body.at {
+            k -= 2
+            x.pending.push(mx_token { word: mx_entry(w, x, k), hide: set })
+        }
+    }
+    true
+}
+
+priv fn mx_replace(w: Tables, mut x: Expander, text: str, mut at: u64, file: str, base: u64, word: u32, hide: u32, depth: u64) -> bool {
+    if x.cond && word == MX_DEFINED { return mx_is_defined(w, mut x, text, mut at, base) }
+    if mx_hidden(x, hide, word) { return false }
+    let body = mx_body_of(w, mut x, mx_live(x, word))
+    if body.special != 0 {
+        let spelling = if body.special == 1 { "${x.line}" }
+            else if body.special == 2 { "\"$file\"" }
+            else { let n = x.counter; x.counter += 1; "$n" }
+        x.pending.push(mx_token { word: mx_intern(w, mut x.r, spelling, 0, spelling.len()) })
+        return true
+    }
+    let args = x.args.len()
+    let tokens = x.tokens.len()
+    let extra = x.extra.len()
+    let done = mx_invoke(w, mut x, text, mut at, file, base, word, hide, body, depth)
+    x.extra.truncate(extra)
+    x.args.truncate(args)
+    x.tokens.truncate(tokens)
+    done
+}
+
+// Appends the expansion of everything above base to x.tokens.
+priv fn mx_rescan(w: Tables, mut x: Expander, text: str, mut at: u64, file: str, base: u64, depth: u64) {
+    let first = x.tokens.len()
+    while x.pending.len() > base && x.fuel != 0 {
+        let top = x.pending.len() - 1
+        let t = x.pending[top]
+        x.pending.truncate(top)
+        let kind = w.kinds[t.word.to_u64()]
+        if kind == 1 {
+            mx_consult(mut x, t.word)
+            if mx_live(x, t.word) != 0 || (x.cond && t.word == MX_DEFINED) {
+                if mx_replace(w, mut x, text, mut at, file, base, t.word, t.hide, depth) { continue }
+            }
+        }
+        if kind != 2 || x.tokens.len() > first { x.tokens.push(t) }
+    }
+    mx_rtrim(w.kinds, mut x.tokens, first)
+}
+
+// Find the names in a block. x.hits receives each use of a live macro and
+// x.live the distinct macros among them, in order. Append the distinct names
+// to words if they are not known yet.
+priv fn mx_scan(w: Tables, mut x: Expander, text: str, cond: bool, fresh: bool, mut words: Vec<u32>) {
+    let b: [u8] = text
+    x.cond = cond
+    x.run += 1
+    x.hits.clear()
+    x.live.clear()
+    x.uses.clear()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if !mx_initial(c) {
+            i = mx_end(b, i)
+            continue
+        }
+        let end = mx_ident_end(b, i)
+        if end < b.len() && end - i <= 3 && (b[end] == '"' || b[end] == 39) {
+            let literal = mx_prefixed(b, i, end)
+            if literal != end { i = literal; continue }
+        }
+        let word = mx_intern(w, mut x.r, text, i, end)
+        let live = mx_live(x, word)
+        if x.marks[word.to_u64()] != x.run {
+            x.marks[word.to_u64()] = x.run
+            if fresh { words.push(word) }
+            if live != 0 { x.live.push(live) }
+        }
+        if live != 0 || (cond && word == MX_DEFINED) {
+            x.hits.push(mx_hit { at: i.to_u32(), end: end.to_u32(), word })
+        }
+        i = end
+    }
+}
+
+// Record that x.out[from..to] replaced text[start..end].
+priv fn mx_edit(w: Tables, mut x: Expander, start: u64, end: u64, from: u64, to: u64) {
+    let word = mx_intern(w, mut x.r, x.out, from, to)
+    x.edits.push(start.to_u32())
+    x.edits.push(end.to_u32())
+    x.edits.push(word)
+}
+
+// Expand the block just scanned into x.out. Returns false if it is unchanged.
+// x.edits receives the same result as (start, end, word) replacements in text.
+priv fn mx_run(w: Tables, mut x: Expander, text: str, file: str, line: u64, jumps: [u32], edits: bool) -> bool {
+    let b: [u8] = text
+    // Charge work for replacement bytes, arguments, substitutions and hide
+    // links, not ordinary source. Allow a burst on short inputs and cap any
+    // one expansion even when the whole chunk is large.
+    x.fuel = 16777216 + b.len() * 128
+    x.line = line
+    x.out.clear()
+    x.edits.clear()
+    x.pending.clear()
+    x.tokens.clear()
+    x.result.clear()
+    x.extra.clear()
+    x.args.clear()
+    x.hides.clear()
+    x.join = mx_join {}
+    let counted = 0u64
+    let jump = 0u64
+    let start = 0u64
+    let edit = 0u64
+    let from = 0u64
+    for h in 0..x.hits.len() {
+        if x.fuel == 0 { break }
+        let hit = x.hits[h]
+        let pos = hit.at.to_u64()
+        // Already consumed as an argument.
+        if pos < start { continue }
+        x.line += std.bytes.count_byte(b[counted..pos], '\n')
+        counted = pos
+        while jump < jumps.len() && jumps[jump].to_u64() <= pos {
+            x.line += jumps[jump + 1].to_u64()
+            jump += 2
+        }
+        let at = hit.end.to_u64()
+        let start_line = x.line
+        x.floor = if x.fuel > 4194304 { x.fuel - 4194304 } else { 0 }
+        if !mx_replace(w, mut x, text, mut at, file, 0, hit.word, 0, 0) { continue }
+        mx_rescan(w, mut x, text, mut at, file, 0, 0)
+        x.line = start_line
+        // Never emit a partial invocation if expansion got out of hand.
+        if x.fuel == 0 { break }
+        mx_write(mut x.out, text[start..pos])
+        // A space added to separate two tokens belongs to the replacement.
+        let to = x.out.len() - (pos - start)
+        if edits && start != 0 { mx_edit(w, mut x, edit, start, from, to) }
+        edit = pos
+        from = x.out.len()
+        for token in x.tokens { mx_write(mut x.out, mx_word(w, token.word)) }
+        x.tokens.clear()
+        x.hides.clear()
+        x.join = mx_join {}
+        start = at
+    }
+    if x.fuel == 0 {
+        x.out = "\u{0}expansion limit"
+        return true
+    }
+    if start == 0 { return false }
+    mx_write(mut x.out, text[start..b.len()])
+    let to = x.out.len() - (b.len() - start)
+    if edits { mx_edit(w, mut x, edit, start, from, to) }
+    true
+}
+
+priv fn mx_text(w: Tables, mut x: Expander, text: str, cond: bool) -> str {
+    let words = Vec.new<u32>()
+    let counter = x.counter
+    x.counter = 0
+    mx_scan(w, mut x, text, cond, false, mut words)
+    let changed = mx_run(w, mut x, text, "", 1, [], false)
+    x.counter = counter
+    if changed { x.out.clone() } else { text.clone() }
+}
+
+pub fn expand(w: Tables, mut x: Expander, text: str) -> str { mx_text(w, mut x, text, false) }
+
+priv fn expand_if(w: Tables, mut x: Expander, text: str) -> str { mx_text(w, mut x, text, true) }
+
+test "mx_ definitions distinguish empty, parenthesized, and tagged function macros" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "EMPTY")
+    define(w, mut d, "VALUE  (42) ")
+    define(w, mut d, "F(x) ((x)+1)")
+    mx_set(w, mut d, "DIRECT", "1")
+    assert expand(w, mut d, "EMPTY VALUE F(DIRECT) F") == " (42) ((1)+1) F"
+    assert expand_if(w, mut d, "defined EMPTY && defined(F) && !defined(X)") == "1 && 1 && !0"
+    mx_unset(w, mut d, "F")
+    assert expand_if(w, mut d, "defined F || F(0)") == "0 || F(0)"
+    define(w, mut d, "F (DIRECT)")
+    assert expand(w, mut d, "F(x)") == "(1)(x)"
+}
+
+test "mx_ rescan aliases across invocation and line boundaries" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "ENTRY ALIAS")
+    define(w, mut d, "ALIAS F")
+    define(w, mut d, "F(x,y) [x;y]")
+    define(w, mut d, "OPEN F(")
+    define(w, mut d, "NUM() 3")
+    define(w, mut d, "APPLY(f) f")
+    assert expand(w, mut d, "\tENTRY\n (NUM(),\n F((a,b), 2))\n") == "\t[3;[(a,b);2]]\n"
+    assert expand(w, mut d, "OPEN 1, 2) APPLY(F)(3,4)") == "[1;2] [3;4]"
+    assert expand(w, mut d, "F (a, b") == "F (a, b"
+    assert expand(w, mut d, "F x; NUM   ( )") == "F x; 3"
+}
+
+test "mx_ hide sets stop cycles without disabling separate calls or nested arguments" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "A B")
+    define(w, mut d, "B A")
+    define(w, mut d, "SELF SELF + 1")
+    define(w, mut d, "REC(x) REC(x)")
+    define(w, mut d, "INC(x) ((x)+1)")
+    define(w, mut d, "ID(x) x")
+    define(w, mut d, "FN ID")
+    assert expand(w, mut d, "A B A") == "A B A"
+    assert expand(w, mut d, "SELF | ID(SELF) | REC(SELF)") == "SELF + 1 | SELF + 1 | REC(SELF + 1)"
+    assert expand(w, mut d, "INC(INC(1))") == "((((1)+1))+1)"
+    assert expand(w, mut d, "FN(FN)(2)") == "ID(2)"
+}
+
+test "mx_ raw and expanded arguments, escaping and header spelling" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "S(x) # x")
+    define(w, mut d, "STR(x) S(x)")
+    define(w, mut d, "PATH dir/header.h")
+    define(w, mut d, "BOTH(x) #x x")
+    assert expand(w, mut d, "S(PATH) STR(PATH)") == "\"PATH\" \"dir/header.h\""
+    assert expand(w, mut d, "BOTH(PATH)") == "\"PATH\" dir/header.h"
+    assert expand(w, mut d, "S(  a\n + \t  b    )") == "\"a + b\""
+    assert expand(w, mut d, r#"S("a  b\n", c)"#) == r#"S("a  b\n", c)"#
+    assert expand(w, mut d, r#"S("a  b\n")"#) == r#""\"a  b\\n\"""#
+}
+
+test "mx_ paste uses unexpanded arguments, placemarkers, and another scan" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "CAT(a,b) a ## b")
+    define(w, mut d, "CAT3(a,b,c) a##b##c")
+    define(w, mut d, "JOIN(a,b) CAT(a,b)")
+    define(w, mut d, "P f")
+    define(w, mut d, "foo 7")
+    define(w, mut d, "OBJ fo##o")
+    define(w, mut d, "Poo 99")
+    define(w, mut d, "FN(x) [x]")
+    assert expand(w, mut d, "CAT(P,oo) JOIN(P,oo) OBJ") == "99 7 7"
+    assert expand(w, mut d, "CAT3(f,,oo) CAT(,foo) CAT(foo,) CAT(,)") == "7 7 7 "
+    assert expand(w, mut d, "CAT(F,N)(3) CAT(a b,c d) CAT(+,=)") == "[3] a bc d +="
+    define(w, mut d, "PASTE ##")
+    assert expand(w, mut d, "a PASTE b") == "a ## b"
+}
+
+test "mx_ variadic tails preserve commas, empty cases and named GNU parameters" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "LOG(n, ...) put(n, ## __VA_ARGS__)")
+    define(w, mut d, "TAIL(xs...) [xs]")
+    define(w, mut d, "OPT(...) start __VA_OPT__(+ (__VA_ARGS__))")
+    define(w, mut d, "EMPTY")
+    define(w, mut d, "N 1")
+    assert expand(w, mut d, "LOG(N) LOG(N,) LOG(N,2, 3)") == "put(1) put(1,) put(1,2, 3)"
+    assert expand(w, mut d, "TAIL(N, f(N,2), 3)") == "[1, f(1,2), 3]"
+    assert expand(w, mut d, "OPT(); OPT(EMPTY); OPT(N, 2);") == "start; start; start + (1, 2);"
+}
+
+test "mx_ character, string, raw and numeric literals are single tokens" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "X 5")
+    define(w, mut d, "R 0")
+    define(w, mut d, "L 0")
+    define(w, mut d, "ID(x) x")
+    let literals = r#"L'X' "X\"X" u8"X" R"tag(X ", ) X)tag" 1'200X 0xFX 1e+2X .3X"#
+    assert expand(w, mut d, literals) == literals
+    assert expand(w, mut d, "ID($literals) X") == "$literals 5"
+    assert expand(w, mut d, "ID(u8R\"d(\nX,)\"\n)d\") X") == "u8R\"d(\nX,)\"\n)d\" 5"
+    define(w, mut d, "_X 6")
+    assert expand(w, mut d, r#"ID("X"_X) ID("X"sv) _X"#) == r#""X"_X "X"sv 6"#
+    assert expand(w, mut d, "Xδ δX X") == "Xδ δX 5"
+}
+
+test "mx_ condition inputs protect defined operands and keep unrecognized probes" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "N 5")
+    define(w, mut d, "H \"x.h\"")
+    define(w, mut d, "PRESENT defined(N)")
+    define(w, mut d, "CHECK(x) defined (x) && defined x && x")
+    assert expand_if(w, mut d, "PRESENT && defined ( N ) && !defined\tQ") == "1 && 1 && !0"
+    assert expand_if(w, mut d, "CHECK(N)") == "1 && 1 && 5"
+    assert expand(w, mut d, "defined(N)") == "defined(5)"
+    assert expand_if(w, mut d, "__has_builtin(foo) || __has_include(H)") == "__has_builtin(foo) || __has_include(\"x.h\")"
+    assert expand_if(w, mut d, "__has_feature(bar) || \"defined(N)\"") == "__has_feature(bar) || \"defined(N)\""
+}
+
+test "mx_ token boundaries do not accidentally paste or form comments" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "PLUS +")
+    define(w, mut d, "DROP()")
+    define(w, mut d, "ID(x) x")
+    define(w, mut d, "PAIR(x) x++ && x!=0")
+    assert expand(w, mut d, "a+PLUS+b /DROP()* ID(aa)bb ID(1).0") == "a+ + +b / * aa bb 1 .0"
+    assert expand(w, mut d, "PAIR(i)") == "i++ && i!=0"
+    assert expand(w, mut d, "ID(value+1) ID(1e)+2 ID(1.)foo") == "value+1 1e +2 1. foo"
+}
+
+test "mx_ guard rejects runaway expansion instead of emitting a partial cache key" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let d = mx_new(move r)
+    define(w, mut d, "OK 0")
+    define(w, mut d, "M0 x")
+    for i in 1u64..25 {
+        let prev = i - 1
+        define(w, mut d, "M$i M$prev M$prev")
+    }
+    assert expand(w, mut d, "OK; M24;") == "\u{0}expansion limit"
+}
+
+test "words keep one number across heads, lengths and buffer ends" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    // Equal in the first 8 or 16 bytes, or up to zeros.
+    let names = ["a", "ab", "abcdefgh", "abcdefghi", "abcdefg", "abcdefghijklmnop", "abcdefghijklmnopq", "abcdefghijklmnopr",
+        "abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyy", "ab\u{0}", "ab\u{0}\u{0}", "\u{0}ab", "é", "éa", "aé"]
+    let ids = Vec.new<u32>()
+    for name in names { ids.push(mx_intern(w, mut r, name, 0, name.len())) }
+    for i in 0..names.len() {
+        assert mx_word(w, ids[i]) == names[i] && mx_word_len(w, ids[i]) == names[i].len()
+        for k in 0..i { assert ids[i] != ids[k] }
+        // The same word in the middle of a text, and right at its end.
+        let inside = "${names[i]} and thirty-two more bytes behind it"
+        let last = "x ${names[i]}"
+        assert mx_intern(w, mut r, inside, 0, names[i].len()) == ids[i]
+        assert mx_intern(w, mut r, last, 2, last.len()) == ids[i]
+    }
+    assert ids[0] == 98 && mx_intern(w, mut r, "defined", 0, 7) == MX_DEFINED && mx_intern(w, mut r, "", 0, 0) == 0
+}
+
+test "words of one group fill it and move on to the next table" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let names = Vec.new<str>()
+    let ids = Vec.new<u32>()
+    let n = 0u64
+    while names.len() < 70 {
+        let name = "word$n"
+        n += 1
+        let (a, c) = mx_head(name, 0, name.len())
+        if mx_hash(name, 0, name.len(), a, c) & 8191 != 77 { continue }
+        ids.push(mx_intern(w, mut r, name, 0, name.len()))
+        names.push(name)
+    }
+    let first = 0u64
+    for slot in 77 * 16..(77 + MX_TRIES) * 16 { if slot % 16 >= 4 && w.slots[slot].load(.Relaxed) != 0 { first += 1 } }
+    assert first == MX_GROUP * MX_TRIES
+    for i in 0..names.len() {
+        assert mx_intern(w, mut r, names[i], 0, names[i].len()) == ids[i] && mx_word(w, ids[i]) == names[i]
+    }
+}
+
+test "a second worker finds words whose tags it cannot see yet" {
+    let (w, one) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    let two = Rooms { of: Vec.filled<Room>(ROWS.len(), Room {}), base: one.base, bytes: one.bytes, fd: -1, worker: 1 }
+    for i in 0u64..500 {
+        let name = "name_$i"
+        let id = if i % 2 == 0 { mx_intern(w, mut one, name, 0, name.len()) } else { mx_intern(w, mut two, name, 0, name.len()) }
+        assert mx_intern(w, mut two, name, 0, name.len()) == id && mx_intern(w, mut one, name, 0, name.len()) == id
+    }
+    let known = sh_used(w, IN_WORDS)
+    let ids = Vec.new<u32>()
+    for i in 0u64..20 { let name = "name_$i"; ids.push(mx_intern(w, mut one, name, 0, name.len())) }
+    // Tags are only a hint. Without them, or with a wrong one everywhere, the
+    // slots and spellings still decide.
+    for tag in [0u8, 255] {
+        for i in 0..MX_TABLES[0].1 * MX_GROUP { w.tag_cells[64 * (i / MX_GROUP) + i % MX_GROUP].store(tag, .Relaxed) }
+        for i in 0u64..20 {
+            let name = "name_$i"
+            assert mx_intern(w, mut two, name, 0, name.len()) == ids[i]
+        }
+    }
+    assert sh_used(w, IN_WORDS) <= known + 2 * RUN[IN_WORDS]
+    // A worker can die between storing a slot and its tag. The next worker to
+    // look for the word restores the tag, so that this costs a row only once.
+    for i in 0..MX_TABLES[0].1 * MX_GROUP { w.tag_cells[64 * (i / MX_GROUP) + i % MX_GROUP].store(0, .Relaxed) }
+    assert mx_intern(w, mut two, "name_3", 0, 6) == ids[3]
+    let next = two.of[IN_WORDS].next
+    assert mx_intern(w, mut two, "name_3", 0, 6) == ids[3] && two.of[IN_WORDS].next == next
+}
+
+test "a worker repeats an initialization that another one did not finish" {
+    let (w, r) = provide { Pool, std.Unsafe } { sh_open(-1) }
+    // The first one got as far as MX_PASTE.
+    for i in 0..MX_TABLES[0].1 * 16 {
+        if i % 16 >= 4 && w.slots[i].load(.Relaxed) > MX_PASTE {
+            w.slots[i].store(0, .Relaxed)
+            w.tag_cells[64 * (i / 16) + i % 16 - 4].store(0, .Relaxed)
+        }
+    }
+    for table in 0..ROWS.len() { w.used[8 * table].store(0, .Relaxed) }
+    let next = Rooms { of: Vec.filled<Room>(ROWS.len(), Room {}), base: r.base, bytes: r.bytes, fd: -1 }
+    mx_words_new(w, mut next)
+    let names = [("a", 98u32), ("defined", MX_DEFINED), ("##", MX_PASTE), ("__VA_OPT__", MX_VA_OPT), ("__STRICT_ANSI__", MX_STRICT)]
+    for (name, id) in names { assert mx_intern(w, mut next, name, 0, name.len()) == id && mx_word(w, id) == name }
+    assert mx_intern(w, mut next, "new", 0, 3) > MX_STRICT
+}

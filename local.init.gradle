@@ -1,0 +1,12 @@
+beforeProject { project ->
+    ['com.android.application', 'com.android.library'].each { id ->
+        project.pluginManager.withPlugin(id) {
+            project.androidComponents.finalizeDsl { android ->
+                android.defaultConfig.externalNativeBuild.cmake.arguments(
+                    '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+                    '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache'
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "bpp"
+    version: "0.1.0"
+    entry: "bpp.main"
+    ffi: Ffi {
+        symbols: ["pp_*", "accept", "close"]
+        linux: Link { c_sources: ["unix.c"] }
+    }
+}

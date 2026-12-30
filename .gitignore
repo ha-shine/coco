@@ -1,0 +1,8 @@
+/src/preprocess
+/profiles/
+/cache-v1/
+/hash
+*.o
+*.sock
+*.sock.lock
+__pycache__/

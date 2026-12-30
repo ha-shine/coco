@@ -1,0 +1,306 @@
+namespace bpp
+
+// Tables that all workers of a pool read and extend. They lie in one mapping,
+// which the parent of the pool passes to each worker as a descriptor. Without
+// it a worker maps the same tables for itself.
+//
+// Nothing in them refers to a request. A row never changes once another worker
+// can find it, and rows are never removed. A worker fills rows that only it has
+// reserved, then stores their number in an atomic cell. Whoever reads the
+// number from that cell can read the rows without a lock. If two workers
+// produce the same thing at once, the first to store its number wins and the
+// other rows go unused. So a worker that dies leaves at most unused rows.
+extern service Pool {
+    fn map(fd: i32, bytes: u64) -> u64 = "pp_map"
+    fn unmap(at: u64, bytes: u64) -> i32 = "pp_unmap"
+    fn view(at: u64, count: u64) -> u64 = "pp_view"
+    fn lock(fd: i32, byte: u64, on: bool) -> i32 = "pp_lock"
+    fn hash(data: [u8], mut digest: [u32]) = "pp_hash"
+    fn binary(path: [u8], mut digest: [u32]) -> i32 = "pp_binary"
+}
+
+// Rows as they are read, and the same memory in cells to fill them.
+@derive(Copy)
+priv struct Table<T> { rows: [T], cells: [std.sync.Atomic<u32>] }
+
+// A spelling, which lies in Tables.text. a and b are its first 16 bytes, so most
+// comparisons need nothing else.
+@repr(C) @derive(Copy)
+priv struct Word { a: u64, b: u64, at: u32, len: u32, hash: u32, spare: u32 }
+
+// The replacement text lies in Tables.text. Its tokens are listed on first use.
+@repr(C) @derive(Copy)
+priv struct mx_macro { word: u32, at: u32, end: u32, func: bool }
+
+// Tokens are (word, parameter) pairs in Tables.lists.
+@repr(C) @derive(Copy)
+priv struct mx_body {
+    at: u32 = 0, count: u32 = 0, params: u32 = 0, size: u32 = 0, special: u8 = 0,
+    func: bool = false, variadic: bool = false, bad: bool = false, paste: bool = false, optional: bool = false,
+}
+
+@repr(u8) @derive(Copy, Eq)
+priv enum Kind {
+    Text, If, Ifdef, Ifndef, Elif, Elifdef, Elifndef, Else, Endif, Define, Undef,
+    Include, IncludeNext, Import, Once, Pragma, Error, Unmatched, Unterminated, Skip,
+}
+
+// One directive or ordinary block. at..end is its text in Tables.text. arg is
+// a block, word, macro or include number by kind. next links the branches of
+// a conditional, counted from the start of the source. For ordinary text it is
+// the list of its line jumps, or 0.
+@repr(C) @derive(Copy)
+priv struct Op { kind: Kind, line: u32, at: u32 = 0, end: u32 = 0, arg: u32 = 0, next: u32 = 0 }
+
+// The ops of one file. guard is the word of its include guard, or 0. spelling is
+// the path that it was read by, and owner the worker that did it.
+@repr(C) @derive(Copy)
+priv struct Source {
+    first: u32, count: u32, guard: u32, includes: u32, spelling: u32, owner: u32,
+    digest: [u32; 4], volatile_time: bool,
+}
+
+// One result of a block. It holds while the names of the block select the same
+// macros (live), and every other name the expansion consulted still has the
+// definition, or absence, it had then (uses, in pairs). Both lie at key in
+// Tables.lists. So do the replacements to make in the text, at..end.
+@repr(C) @derive(Copy)
+priv struct Variant { next: u32, key: u32, live: u32, uses: u32, at: u32, end: u32, truth: bool = false, owner: u32 = 0 }
+
+// A path as reached through one configuration's search list, with the position
+// from which #include_next continues. The cells after these three are filled
+// when a worker first gets there: where the places that its includes lead to
+// start in Tables.kids, the guard of the source, and last the source.
+@repr(C) @derive(Copy)
+priv struct Place { path: u32, next: u32, config: u32, kids: u32, guard: u32, source: u32, spare: u64 }
+priv const PLACE: u64 = 8
+priv const KIDS: u64 = 3
+priv const GUARD: u64 = 4
+priv const SOURCE: u64 = 5
+
+// Where an include leads: place, or 0 if nowhere.
+@repr(C) @derive(Copy)
+priv struct Lookup { config: u32, start: u32, spec: u32, dir: u32, place: u32, owner: u32 }
+
+// Command-line flags: search directories, forced includes and the definitions
+// in force at the start as (word, macro) pairs, all in Tables.lists.
+@repr(C) @derive(Copy)
+priv struct Config { dirs: u32, forced: u32, defs: u32, end: u32, cpp: bool }
+
+priv struct Tables {
+    text: view str, bytes: [std.sync.Atomic<u64>], lists: Table<u32>,
+    words: Table<Word>, kinds: [u8], kind_cells: [std.sync.Atomic<u8>],
+    tags: [u8], tag_cells: [std.sync.Atomic<u8>], slots: [std.sync.Atomic<u32>],
+    macros: Table<mx_macro>, bodies: Table<mx_body>,
+    sources: Table<Source>, ops: Table<Op>, variants: Table<Variant>,
+    places: Table<Place>, lookups: Table<Lookup>, configs: Table<Config>,
+    // Two cells for each block: its distinct names, then its results.
+    blocks: [std.sync.Atomic<u64>],
+    // What a word stands for as a path, as a set of flags, or as a definition
+    // that many configurations share. No word is two of these.
+    means: [std.sync.Atomic<u32>],
+    parents: [std.sync.Atomic<u32>],
+    body_of: [std.sync.Atomic<u32>], place_slots: [std.sync.Atomic<u32>], lookup_slots: [std.sync.Atomic<u32>],
+    // The places that includes lead to, plus 1.
+    kids: [std.sync.Atomic<u32>],
+    used: [std.sync.Atomic<u64>],
+}
+
+// Rows are handed out in runs, so that workers seldom meet at a counter.
+priv const IN_TEXT: u64 = 0
+priv const IN_LISTS: u64 = 1
+priv const IN_WORDS: u64 = 2
+priv const IN_MACROS: u64 = 3
+priv const IN_BODIES: u64 = 4
+priv const IN_SOURCES: u64 = 5
+priv const IN_OPS: u64 = 6
+priv const IN_BLOCKS: u64 = 7
+priv const IN_VARIANTS: u64 = 8
+priv const IN_PLACES: u64 = 9
+priv const IN_LOOKUPS: u64 = 10
+priv const IN_CONFIGS: u64 = 11
+priv const IN_KIDS: u64 = 12
+priv const WORKERS: u64 = 13
+priv const READY: u64 = 14
+priv const RUN: [u64; 13] = [65536, 16384, 64, 64, 16, 1, 1, 64, 64, 64, 64, 1, 1024]
+// Pages that nobody has written cost nothing. Text and lists have 32-bit
+// offsets. The limits lie far above the point at which a worker starts over.
+priv const ROWS: [u64; 13] = [
+    3221225472, 1073741824, 8388608, 16777216, 4194304, 1048576, 67108864, 33554432, 16777216, 1048576, 1048576, 65536, 268435456,
+]
+// Slots of the place and lookup tables: where each table starts, and its size.
+// Like a word, a row moves on to the next table if the slots that it may use in
+// one table are taken.
+priv const TABLES: [(u64, u64); 3] = [(0, 65536), (65536, 524288), (589824, 4194304)]
+priv const TRIES: u64 = 16
+priv const SLOTS: u64 = 4784128
+
+@derive(Copy)
+priv struct Room { next: u64 = 0, end: u64 = 0 }
+
+// What one worker has reserved, and its mapping.
+priv struct Rooms { of: Vec<Room>, base: u64, bytes: u64, fd: i32, worker: u32 = 0 }
+
+priv fn sh_rows<T>(base: u64, mut at: u64, count: u64) -> [T] needs { Pool, std.Unsafe } {
+    let from = base + at
+    at = (at + count * std.mem.size_of<T>() + 4095) / 4096 * 4096
+    std.ffi.Ptr.from_raw<[T]>(Pool.view(from, count)).read()
+}
+
+priv fn sh_table<T>(base: u64, mut at: u64, count: u64) -> Table<T> needs { Pool, std.Unsafe } {
+    let from = at
+    let rows = sh_rows<T>(base, mut at, count)
+    let cells = sh_rows<std.sync.Atomic<u32>>(base, mut from, count * std.mem.size_of<T>() / 4)
+    Table<T> { rows, cells }
+}
+
+priv fn sh_tables(base: u64, mut at: u64) -> Tables needs { Pool, std.Unsafe } {
+    let used = sh_rows<std.sync.Atomic<u64>>(base, mut at, 512)
+    let from = at
+    let bytes = sh_rows<std.sync.Atomic<u64>>(base, mut at, ROWS[IN_TEXT] / 8)
+    let text = std.ffi.Ptr.from_raw<view str>(Pool.view(base + from, ROWS[IN_TEXT])).read()
+    from = at
+    let kinds = sh_rows<u8>(base, mut at, ROWS[IN_WORDS])
+    let kind_cells = sh_rows<std.sync.Atomic<u8>>(base, mut from, ROWS[IN_WORDS])
+    from = at
+    let slots = sh_rows<std.sync.Atomic<u32>>(base, mut from, 16 * MX_GROUPS)
+    from = at
+    let tags = sh_rows<u8>(base, mut at, 64 * MX_GROUPS)
+    let tag_cells = sh_rows<std.sync.Atomic<u8>>(base, mut from, 64 * MX_GROUPS)
+    Tables {
+        used, text, bytes, kinds, kind_cells, tags, tag_cells, slots,
+        lists: sh_table<u32>(base, mut at, ROWS[IN_LISTS]),
+        words: sh_table<Word>(base, mut at, ROWS[IN_WORDS]),
+        macros: sh_table<mx_macro>(base, mut at, ROWS[IN_MACROS]),
+        bodies: sh_table<mx_body>(base, mut at, ROWS[IN_BODIES]),
+        sources: sh_table<Source>(base, mut at, ROWS[IN_SOURCES]),
+        ops: sh_table<Op>(base, mut at, ROWS[IN_OPS]),
+        variants: sh_table<Variant>(base, mut at, ROWS[IN_VARIANTS]),
+        places: sh_table<Place>(base, mut at, ROWS[IN_PLACES]),
+        lookups: sh_table<Lookup>(base, mut at, ROWS[IN_LOOKUPS]),
+        configs: sh_table<Config>(base, mut at, ROWS[IN_CONFIGS]),
+        blocks: sh_rows<std.sync.Atomic<u64>>(base, mut at, 2 * ROWS[IN_BLOCKS]),
+        means: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        parents: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        body_of: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_MACROS]),
+        place_slots: sh_rows<std.sync.Atomic<u32>>(base, mut at, SLOTS),
+        lookup_slots: sh_rows<std.sync.Atomic<u32>>(base, mut at, SLOTS),
+        kids: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_KIDS]),
+    }
+}
+
+/// Map the tables of the pool, or private ones if fd is negative. The first
+/// worker enters the words that have fixed numbers.
+priv fn sh_open(fd: i32) -> (Tables, Rooms) needs { Pool, std.Unsafe } {
+    // The first pass only adds up the sizes.
+    let bytes = 0u64
+    let _sizes = sh_tables(4096, mut bytes)
+    let base = Pool.map(fd, bytes)
+    assert base != 0
+    let at = 0u64
+    let w = sh_tables(base, mut at)
+    let r = Rooms { of: Vec.filled<Room>(ROWS.len(), Room {}), base, bytes, fd }
+    let _held = Pool.lock(fd, 0, true)
+    if w.used[8 * READY].load(.Acquire) == 0 {
+        // If a worker died here, this enters the same rows again.
+        for table in 0..ROWS.len() { w.used[8 * table].store(0, .Relaxed) }
+        mx_words_new(w, mut r)
+        w.used[8 * READY].store(1, .Release)
+    }
+    let _free = Pool.lock(fd, 0, false)
+    r.worker = w.used[8 * WORKERS].fetch_add(1, .Relaxed).to_u32()
+    (w, r)
+}
+
+/// Reserve n rows that no other worker has.
+@inline
+priv fn sh_take(w: Tables, mut r: Rooms, table: u64, n: u64) -> u64 {
+    let at = r.of[table].next
+    if at + n > r.of[table].end { return sh_refill(w, mut r, table, n) }
+    r.of[table].next = at + n
+    at
+}
+
+@inline(never)
+priv fn sh_refill(w: Tables, mut r: Rooms, table: u64, n: u64) -> u64 {
+    let run = std.num.max(n, RUN[table])
+    // A worker starts over between requests. One request alone can still use
+    // up a table. That ends this worker, which leaves the rest to the others.
+    assert sh_used(w, table) + run <= ROWS[table]
+    let at = w.used[8 * table].fetch_add(run, .Relaxed)
+    assert at + run <= ROWS[table]
+    if n < run { r.of[table] = Room { next: at + n, end: at + run } }
+    at
+}
+
+@inline
+priv fn sh_used(w: Tables, table: u64) -> u64 { w.used[8 * table].load(.Relaxed) }
+
+@inline
+priv fn sh_set(cells: [std.sync.Atomic<u32>], at: u64, values: [u32]) {
+    for i in 0..values.len() { cells[at + i].store(values[i], .Relaxed) }
+}
+
+priv fn sh_list(w: Tables, mut r: Rooms, values: [u32]) -> u32 {
+    let at = sh_take(w, mut r, IN_LISTS, values.len())
+    sh_set(w.lists.cells, at, values)
+    at.to_u32()
+}
+
+/// Copy text into the tables. It starts at a multiple of 8, so no cell of it
+/// belongs to other text.
+priv fn sh_text(w: Tables, mut r: Rooms, b: [u8]) -> u32 {
+    let at = sh_take(w, mut r, IN_TEXT, (b.len() + 7) / 8 * 8)
+    let to = at / 8
+    let i = 0u64
+    while i + 8 <= b.len() {
+        w.bytes[to].store(std.bytes.load_u64_le(b, i), .Relaxed)
+        to += 1
+        i += 8
+    }
+    if i < b.len() {
+        let last = 0u64
+        for k in i..b.len() { last = last | (b[k].to_u64() << (8 * (k - i))) }
+        w.bytes[to].store(last, .Relaxed)
+    }
+    at.to_u32()
+}
+
+/// Find the row that starts with key, looking from slot hash on. If there is
+/// none, enter row, unless that is 0. Returns the row that is in the table.
+@inline
+priv fn sh_enter(slots: [std.sync.Atomic<u32>], hash: u64, cells: [std.sync.Atomic<u32>], width: u64, key: [u32], row: u32) -> u32 {
+    for (first, size) in TABLES {
+        for n in 0..TRIES {
+            let i = first + ((hash + n) & (size - 1))
+            let known = slots[i].load(.Acquire)
+            if known == 0 {
+                if row == 0 { return 0 }
+                let (found, stored) = slots[i].compare_exchange(0, row, .AcqRel, .Acquire)
+                if stored { return row }
+                known = found
+            }
+            let k = 0u64
+            while k < key.len() && cells[known.to_u64() * width + k].load(.Relaxed) == key[k] { k += 1 }
+            if k == key.len() { return known }
+        }
+    }
+    // The row limits prevent that all tables are full.
+    assert row == 0
+    0
+}
+
+/// Store the first value for a cell. Returns the value that is there.
+@inline
+priv fn sh_first(cell: std.sync.Atomic<u32>, value: u32) -> u32 {
+    let (found, stored) = cell.compare_exchange(0, value, .AcqRel, .Acquire)
+    if stored { value } else { found }
+}
+
+@inline
+@overflow(wrap)
+priv fn sh_mix(a: u64, b: u64) -> u64 {
+    let h = (a ^ (b * 0x9e3779b97f4a7c15)) * 0xd6e8feb86659fd93
+    h = (h ^ (h >> 32)) * 0xd6e8feb86659fd93
+    h ^ (h >> 32)
+}
