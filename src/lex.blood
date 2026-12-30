@@ -206,21 +206,43 @@ priv fn lx_next(s: str, mut cursor: lx_cursor, mut out: str, mut jumps: Vec<(u32
     while cursor.pos < s.len() {
         let text = out.len()
         let line = lx_clean_line(s, mut cursor.pos, mut cursor.physical, mut out, mut jumps)
-        if line == 0 { continue }
-        let b: [u8] = out
-        let end = b.len()
-        while end > text && lx_space(b[end - 1]) { end -= 1 }
-        let name = text
-        while lx_space(b[name]) { name += 1 }
-        name += 1
-        while name < end && lx_space(b[name]) { name += 1 }
-        let name_end = name
-        while name_end < end && lx_word(b[name_end]) { name_end += 1 }
-        let body = name_end
-        while body < end && lx_space(b[body]) { body += 1 }
-        return lx_cut { text, line: block, directive: line, name, name_end, body, body_end: end }
+        if line != 0 { return lx_parts(out, text, block, line) }
     }
     lx_cut { text: out.len(), line: block }
+}
+
+priv fn lx_parts(b: [u8], text: u64, line: u64, directive: u64) -> lx_cut {
+    let end = b.len()
+    while end > text && lx_space(b[end - 1]) { end -= 1 }
+    let name = text
+    while lx_space(b[name]) { name += 1 }
+    name += 1
+    while name < end && lx_space(b[name]) { name += 1 }
+    let name_end = name
+    while name_end < end && lx_word(b[name_end]) { name_end += 1 }
+    let body = name_end
+    while body < end && lx_space(b[body]) { body += 1 }
+    lx_cut { text, line, directive, name, name_end, body, body_end: end }
+}
+
+/// Read the line that Pool.skip has found, if it is a directive or the end of the
+/// source. Otherwise go on behind it. state holds the position, the line and
+/// whether the text so far has anything but blanks and comments.
+priv fn lx_found(s: str, mut state: [u64], mut out: str, mut jumps: Vec<(u32, u32)>, mut cut: lx_cut) -> bool {
+    out.clear()
+    jumps.clear()
+    cut = lx_cut { text: 0, line: 0 }
+    if state[0] == s.len() { return true }
+    let at = lx_cursor { pos: state[0], physical: state[1] }
+    let line = lx_clean_line(s, mut at.pos, mut at.physical, mut out, mut jumps)
+    state[0] = at.pos
+    state[1] = at.physical
+    if line == 0 {
+        if !lx_trim(out).is_empty() { state[2] = 1 }
+        return false
+    }
+    cut = lx_parts(out, 0, 0, line)
+    true
 }
 
 priv fn lx_newlines(source: str) -> str { source.replace("\r\n", "\n").replace("\r", "\n") }
@@ -292,4 +314,44 @@ test "split_source accepts all horizontal whitespace but not a token paste" {
     assert p.len() == 2
     assert p[0].kind == "custom" && p[0].text == "foo bar"
     assert p[1].kind == "" && p[1].line == 2 && p[1].text == "##define X"
+}
+
+test "lx_found finds what lx_next finds, whatever surrounds the directives" {
+    let parts = ["#define A 1\n", "#if X // c\n", " /* a\n b */ # endif /* c */\n", "int x = 1'000 / 2; // it's #x\n", "\n", "  \t\n", "/**/", "/* ** #if */",
+        "\\\n", "\"#a\\\"\" ", "'\"' ", "'\\'' ", "R\"x(\n#define N\n)x\"", "u8R\"(\")\" ", "L'\\\\' ", "\"a\\\\\\\n#b\"\n", "\"a\\\n#b\"\n", "\"open\n",
+        "/", "*", "/\\\n* #c *\\\n/", "/\\\n/ d\n", "// e\\\n#f\n", "##g\n", "#\\\n#h\n", "a # b\n", "#", "\\", "\\\\\n", ".'5' ", "x'", "é\"", "1.'0'", "#include <a//b>\n", "#pragma once\n", "\u{b}#undef B\u{c}\n",
+        " /*\n#define K\n*/", "/*\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n*/",
+        "R\\\n\"(\n#define M\n)\"", "1.'0' /*\n#define L\n*/"]
+    let seed = 7u64
+    provide { Pool } {
+        for _ in 0..30000 {
+            let s = ""
+            for _ in 0..1 + seed % 9 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                s.push(parts[(seed >> 33) % parts.len()])
+                // Move the parts across the blocks that are compared at once.
+                if (seed >> 20) % 7 == 0 { for _ in 0..(seed >> 40) % 70 { s.push(" ") } }
+            }
+            let a = lx_cursor {}
+            let state = [0u64, 1, 0]
+            let one = ""
+            let two = ""
+            let jumps = Vec.new<(u32, u32)>()
+            loop {
+                let x = lx_next(s, mut a, mut one, mut jumps)
+                state[2] = 0
+                let y = lx_cut { text: 0, line: 0 }
+                let found = false
+                while !found {
+                    Pool.skip(s, mut state)
+                    found = lx_found(s, mut state, mut two, mut jumps, mut y)
+                }
+                let text: view str = one[..x.text]
+                assert x.directive == y.directive && (state[2] != 0) != lx_trim(text).is_empty()
+                if x.directive == 0 { break }
+                assert one[x.name..x.name_end] == two[y.name..y.name_end] && one[x.body..x.body_end] == two[y.body..y.body_end]
+                assert a.pos == state[0] && a.physical == state[1]
+            }
+        }
+    }
 }

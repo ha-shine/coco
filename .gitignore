@@ -1,7 +1,5 @@
-/src/preprocess
-/profiles/
+/coco
 /cache-v1/
-/hash
 *.o
 *.sock
 *.sock.lock

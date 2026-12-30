@@ -1,0 +1,182 @@
+namespace bpp
+
+extern service Linux {
+    fn supported() -> bool = "pp_supported"
+    fn memfd() -> i32 = "pp_memfd"
+    fn fork_worker(@ptr mut ready: [i32]) -> i32 = "pp_fork"
+    fn stop(pid: i32) = "pp_stop"
+}
+
+priv const ALIASES: [str; 3] = ["sccache", "driver", "driver++"]
+
+// The launcher owns every PID, including workers started before a startup failure.
+priv fn start_pool(dir: str, mut pids: Vec<i32>) -> bool
+    needs { Linux, Socket, Pool, std.Unsafe, std.sys.Fs, std.sys.Process } {
+    let listener = Socket.listen("$dir/pp.sock")
+    if listener < 0 { return false }
+    defer { let _ = Socket.close(listener) }
+    let shared = Linux.memfd()
+    if shared < 0 { return false }
+    defer { let _ = Socket.close(shared) }
+    for _ in 0..12 {
+        let ready = [-1i32]
+        let pid = Linux.fork_worker(mut ready)
+        if pid < 0 { return false }
+        if pid == 0 {
+            serve(listener, shared, ready[0])
+            std.sys.Process.exit(70)
+        }
+        pids.push(pid)
+    }
+    true
+}
+
+priv fn invoke(argv: Vec<str>, env: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    match std.sys.IoChild.wait(move child)? {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 70,
+    }
+}
+
+priv fn build(move args: Vec<str>) -> u8
+    needs { Linux, Socket, Pool, std.Unsafe, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: coco COMMAND [ARG ...]")
+        return 64
+    }
+    if !Linux.supported() {
+        std.sys.Stdio.eprintln("coco requires BMI1/2, POPCNT, AVX2 and AVX-512F/BW/DQ/VL.")
+        return 64
+    }
+    let exe = std.sys.Process.self_path()?
+    let root = std.path.parent(exe) ?? "."
+    let stock = std.sys.which("sccache", .BinaryOnly) ?? ""
+    if stock.is_empty() || std.sys.Fs.resolve(stock)? == exe {
+        std.sys.Stdio.eprintln("Put stock sccache 0.23.0 on PATH before running coco.")
+        return 64
+    }
+    let bin = std.os.env("PP_NDK_BIN") ?? ""
+    if bin.is_empty() || !std.sys.Fs.exists("$bin/clang++")? || !std.sys.Fs.exists("$bin/clang")? {
+        std.sys.Stdio.eprintln("Set PP_NDK_BIN to the NDK toolchain bin directory.")
+        return 64
+    }
+    let ndk = std.sys.Fs.resolve(bin)?
+    // Only the build and its private sccache server see these names. No
+    // generated paths enter CMake's persistent compiler launcher settings.
+    let dir = std.os.temp_dir(std.sys.Fs.resolve(std.sys.temp_dir())?, "coco")?
+    defer std.sys.Fs.remove_tree(dir)?
+    if "$dir/pp.sock".len() > 107 {
+        std.sys.Stdio.eprintln("coco: Unix socket path too long. Set TMPDIR to a shorter path.")
+        return 64
+    }
+    for name in ALIASES {
+        std.os.symlink(exe, "$dir/$name")?
+        // posix_spawnp searches the parent's PATH, before applying cmd.env.
+        if args[0] == name { args[0] = "$dir/$name" }
+    }
+    write_file("$dir/local.toml", "")?
+    let path = std.os.env("PATH") ?? ""
+    let env: Vec<str> = [
+        "PATH=$dir:$path", "PP_NDK_BIN=$ndk", "COCO_RUN=$dir", "COCO_SCCACHE=$stock",
+        "SCCACHE_DIR=$root/cache-v1", "SCCACHE_CONF=$dir/local.toml", "SCCACHE_DIRECT=false",
+        "SCCACHE_SERVER_UDS=$dir/s.sock", "SCCACHE_BASEDIRS_GIT_ROOT=true", "SCCACHE_IDLE_TIMEOUT=3600",
+    ]
+    for (key, value) in std.sys.Env.vars() {
+        if key.starts_with("SCCACHE_") || key == "PATH" || key == "PP_NDK_BIN" ||
+            key == "COCO_RUN" || key == "COCO_SCCACHE" { continue }
+        env.push("$key=$value")
+    }
+    let check = std.sys.command(stock)
+    check.args.push("--version")
+    check.env = .Some(env.clone())
+    let version = std.sys.Process.run_status(check)?
+    if version.status != (.Code { code: 0 }) || version.stdout.trim() != "sccache 0.23.0" {
+        std.sys.Stdio.eprintln("coco requires sccache 0.23.0.")
+        return 64
+    }
+    let pids = Vec.new<i32>()
+    defer { for i in 0..pids.len() { Linux.stop(pids[i]) } }
+    if !start_pool(dir, mut pids) {
+        std.sys.Stdio.eprintln("coco: failed to start workers in $dir")
+        return 70
+    }
+    let started = invoke([stock.clone(), "--start-server"], env)?
+    if started != 0 { return started }
+    let result = try invoke(args, env)
+    let stopped = invoke([stock.clone(), "--stop-server"], env)?
+    let code = result?
+    if code != 0 { code } else { stopped }
+}
+
+// Replace the process so Clang and sccache inherit the original pipes and exit
+// status. No shell tokenization, even for arguments with spaces or quotes.
+priv fn forward(program: str, move args: Vec<str>) -> u8 needs { std.sys.ProcSys, std.sys.Stdio } {
+    let argv: Vec<str> = [program.clone()]
+    argv.append_move(move args)
+    let _ = std.sys.ProcSys.execve(program, argv, std.sys.inherited_env()) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("coco: cannot execute $program (errno $code)")
+            return 126
+        }
+    }
+    126
+}
+
+priv fn dispatch(name: str, move args: Vec<str>) -> u8
+    needs { std.sys.ProcSys, Socket, std.sys.Env, std.sys.FsSys, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.os.env("COCO_RUN") ?? ""
+    let ndk = std.os.env("PP_NDK_BIN") ?? ""
+    if dir.is_empty() || ndk.is_empty() || args.is_empty() { return 64 }
+    if name == "sccache" {
+        let stock = std.os.env("COCO_SCCACHE") ?? ""
+        if args[0] == "$ndk/clang++" { args[0] = "$dir/driver++" }
+        else if args[0] == "$ndk/clang" { args[0] = "$dir/driver" }
+        else if !args[0].starts_with("--") {
+            std.sys.Stdio.eprintln("coco: expected NDK clang or clang++")
+            return 64
+        }
+        return forward(stock, move args)
+    }
+    let cpp = name == "driver++"
+    let compiler = if cpp { "$ndk/clang++" } else { "$ndk/clang" }
+    if !args.contains("-E") {
+        if args.contains("-c") { return forward(compiler, move args) }
+        return 64
+    }
+    let request: Vec<str> = []
+    if !args.contains("-MD") && args[args.len() - 1].ends_with("/testfile.c") {
+        // sccache probes the compiler family before it sends any real job.
+        request = ["-x", if cpp { "c++" } else { "c" }, abi_target(.Arm64), "--sysroot", "$ndk/../sysroot"]
+    } else {
+        if !args.contains("-MD") || (std.os.env("SCCACHE_DIRECT") ?? "") != "false" { return 64 }
+        request = ["--pulse-fp-v1", compiler, "-D__building_module(x)=0"]
+    }
+    // Workers run in the build's original directory, not Ninja's directory.
+    for i in 0..args.len() {
+        if i > 0 && args[i - 1] == "-MF" && !args[i].starts_with("/") {
+            args[i] = std.path.join(std.sys.cwd()?, args[i])
+        }
+    }
+    request.append_move(move args)
+    let status = Socket.send("$dir/pp.sock", std.text.join(request, "\u{0}"))
+    if status < 0 { return 70 }
+    status.to_u8()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno } {
+    provide { Linux, Socket, Pool, std.Unsafe, std.os.Libc, std.sys.ProcSys, std.sys.FsSys } {
+        let .Some(raw) = std.os.argv0_bytes() else { return 64 }
+        let name = std.path.file_name(raw.to_str() ?? "") ?? ""
+        let args = std.os.args()
+        for alias in ALIASES { if name == alias { return dispatch(name, move args)? } }
+        build(move args)?
+    }
+}

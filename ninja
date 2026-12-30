@@ -1,8 +1,0 @@
-#!/bin/sh
-set -eu
-case "$* $PWD" in
-  *react-native-skia*) jobs=4 ;;
-  */mobile/android/app*) jobs=8 ;;
-  *) exec 9>"$GRADLE_USER_HOME/other-native.lock"; flock 9; jobs=4 ;;
-esac
-exec "$(dirname "$0")/ninja.real" -j"$jobs" "$@"

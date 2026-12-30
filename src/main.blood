@@ -1,8 +1,8 @@
 namespace bpp
 
 extern service Socket {
-    fn send(packet: [u8]) -> i32 = "pp_send"
-    fn accept(fd: i32, addr: u64, len: u64) -> i32 = "accept"
+    fn listen(path: [u8]) -> i32 = "pp_listen"
+    fn send(path: [u8], packet: [u8]) -> i32 = "pp_send"
     fn receive(fd: i32, mut packet: [u8], mut streams: [i32]) -> i64 = "pp_receive"
     fn reply(fd: i32, status: i32) -> i32 = "pp_reply"
     fn write(fd: i32, data: [u8]) -> i32 = "pp_write"
@@ -17,29 +17,55 @@ priv const PIECE: u64 = 262144
 // It leaves the shared tables then and goes on with tables of its own.
 priv const LIMIT: u64 = 268435456
 
-// What one worker keeps for itself. seen and once hold the last request that
-// met a path or was told to skip a source. folder lists the names in a
-// directory, or is 1 if it cannot be listed. All four go by number.
+// What a visit consulted or changed, in order. Each entry has a number of the
+// given kind. ON_READ and ON_IMPORT also have the value that was found.
+priv const ON_READ: u32 = 0
+priv const ON_WRITE: u32 = 0x20000000
+priv const ON_PATH: u32 = 0x40000000
+priv const ON_NAME: u32 = 0x60000000
+priv const ON_IMPORT: u32 = 0x80000000
+priv const ON_MEMO: u32 = 0xa0000000
+priv const ON_NEXT: u32 = 0xc0000000
+priv const ON_KIND: u32 = 0xe0000000
+// Shorter visits are as fast as finding their result, and a place with many
+// results is unlikely to profit from more.
+priv const MEMO_STEPS: u64 = 16
+priv const MEMO_VARIANTS: u32 = 24
+priv const MEMO_RATIO: u64 = 4
+priv const MEMO_FIRST: u32 = 1
+
+// Lists to sort out the log of a visit. For each word, path and name the last
+// round that met it. Rounds go up by two, and a word that was written has the
+// odd number.
+priv struct Digest {
+    round: u32 = 0, words: Vec<u32>, paths: Vec<u32>, names: Vec<u32>,
+    read: Vec<u32> = [], written: Vec<u32> = [], met: Vec<u32> = [], named: Vec<u32> = [], imported: Vec<u32> = [],
+}
+
+// What one worker keeps for itself. seen holds the last request that met a
+// path. order lists the paths of this request.
 priv struct Cache {
-    memo: bool, x: Expander, request: u32 = 0, fingerprint: bool = false,
-    seen: Vec<u32>, once: Vec<u32>, folder: Vec<u32>, folders: Vec<Map<str, bool>> = [],
-    names: Vec<u32> = [], head: u64 = 0, out: Vec<u8> = [], deps: Vec<u8> = [], peers: [u64; 3] = [0, 0, 0],
+    x: Expander, request: u32 = 0, fingerprint: bool = false,
+    full: bool = false, seen: Vec<u32>, order: Vec<u32>, count: u64 = 0,
+    log: Vec<(u32, u32)> = [], recording: bool = false, sum: Digest,
+    names: Vec<u32> = [], head: u64 = 0, out: Vec<u8> = [],
 }
 
 priv struct Unit {
-    config: u32, out: i32, err: i32, sent: u64 = 0, broken: bool = false,
-    loaded: u64 = 0, reused: u64 = 0, hits: u64 = 0, misses: u64 = 0, saved: u64 = 0, errors: u64 = 0,
+    abi: Abi, head: u32, out: i32, err: i32, sent: u64 = 0, broken: bool = false,
+    errors: u64 = 0, directives_only: bool, retry: bool = false, forced: bool = false,
+    steps: u64 = 0, deepest: u64 = 0,
 }
 
-priv fn new_cache(memo: bool, move r: Rooms) -> Cache {
-    let c = Cache {
-        memo, x: mx_new(move r), seen: Vec.filled<u32>(ROWS[IN_WORDS], 0),
-        once: Vec.filled<u32>(ROWS[IN_SOURCES], 0), folder: Vec.filled<u32>(ROWS[IN_WORDS], 0),
+priv fn new_cache(move r: Rooms) -> Cache {
+    Cache {
+        x: mx_new(move r), seen: Vec.filled<u32>(ROWS[IN_WORDS], 0), order: Vec.filled<u32>(ROWS[IN_WORDS], 0),
+        sum: Digest {
+            words: Vec.filled<u32>(ROWS[IN_WORDS], 0), paths: Vec.filled<u32>(ROWS[IN_WORDS], 0),
+            names: Vec.filled<u32>(ROWS[IN_NAMES], 0),
+        },
         out: Vec.with_capacity_u8(2 * PIECE),
     }
-    c.folders.push(Map.new())
-    c.folders.push(Map.new())
-    c
 }
 
 priv fn full(w: Tables) -> bool {
@@ -58,6 +84,16 @@ priv fn flush(mut c: Cache, mut u: Unit) needs { Socket } {
     u.sent += c.out.len()
     if !u.broken && Socket.write(u.out, c.out) != 0 { u.broken = true }
     c.out.clear()
+}
+
+@inline
+priv fn note(mut c: Cache, what: u32, value: u32) { if c.recording { c.log.push((what, value)) } }
+
+// Change a macro or once word for the rest of the request.
+@inline
+priv fn change(mut c: Cache, word: u32, value: u32) {
+    mx_assign(mut c.x, word, value)
+    note(mut c, ON_WRITE | word, 0)
 }
 
 // A path has the number of the word that spells it.
@@ -95,26 +131,52 @@ priv fn kind_code(k: Kind) -> u32 {
     }
 }
 
-priv fn load(w: Tables, mut c: Cache, path: u32, move s: str) -> u32 needs { Pool } {
+@inline
+priv fn file_text(w: Tables, n: u64) -> view str from { w } { w.file[0..n] }
+
+// Read a file and enter its ops. Returns its number, or NONE if it cannot be
+// read. Fingerprints need only the directives, so the ordinary text is left out
+// unless the request expands it.
+priv fn load(w: Tables, mut c: Cache, path: u32) -> u32 needs { Pool } {
+    let facts = [0u64, 0, 0, 0]
+    if Pool.read(mx_word(w, path), mut facts) != 0 { return NONE }
+    let bytes: [u8] = w.file
+    bytes = bytes[0..facts[0]]
+    let valid = ""
+    if facts[1] == 0 { valid = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => { return NONE } } }
     // Hash the original bytes, including directives, comments, and line endings.
     let digest = [0u32, 0, 0, 0]
-    Pool.hash(s, mut digest)
-    let clock = s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
-    if s.contains("\r") { s = lx_newlines(s) }
+    Pool.hash(bytes, mut digest)
+    if facts[2] != 0 { valid = lx_newlines(if facts[1] == 0 { move valid } else { file_text(w, facts[0]).to_owned() }) }
+    let s: view str = if facts[1] == 0 || facts[2] != 0 { valid } else { w.file[0..facts[0]] }
+    let full = c.full
     let ops = Vec.new<Op>()
     let includes = 0u32
     let guard = Guard {}
     let open = Vec.new<Branch>()
     let broken = false
     let cursor = lx_cursor {}
+    let state = [if s.starts_with("\u{feff}") { 3u64 } else { 0 }, 1, 0]
     let line = ""
     let splices = Vec.new<(u32, u32)>()
     while cursor.pos < s.len() {
-        let cut = lx_next(s, mut cursor, mut line, mut splices)
+        let cut = lx_cut { text: 0, line: 0 }
+        if full {
+            cut = lx_next(s, mut cursor, mut line, mut splices)
+            state[2] = if line[..cut.text].trim_view().is_empty() { 0 } else { 1 }
+        } else {
+            state[2] = 0
+            let found = false
+            while !found {
+                Pool.skip(s, mut state)
+                found = lx_found(s, mut state, mut line, mut splices, mut cut)
+            }
+            cursor.pos = state[0]
+        }
         let block: view str = line[..cut.text]
-        if !block.trim_view().is_empty() {
+        if state[2] != 0 {
             track(mut guard, "", "")
-            if !broken {
+            if full && !broken {
                 let o = Op { kind: .Text, line: cut.line.to_u32(), arg: sh_take(w, mut c.x.r, IN_BLOCKS, 1).to_u32() }
                 if splices.len() != 0 {
                     let jumps: Vec<u32> = [(2 * splices.len()).to_u32()]
@@ -185,6 +247,7 @@ priv fn load(w: Tables, mut c: Cache, path: u32, move s: str) -> u32 needs { Poo
                 includes += 1
             }
             hold(w, mut c, mut op, text)
+            if op.arg != NONE { op.next = name_id(w, mut c, text) }
         } else if k == "pragma" {
             if text == "once" { op.kind = .Once } else {
                 let shown = pragma_line(text)
@@ -214,10 +277,11 @@ priv fn load(w: Tables, mut c: Cache, path: u32, move s: str) -> u32 needs { Poo
         sh_set(w.ops.cells, 6 * (first + i), [kind_code(o.kind), o.line, o.at, o.end, o.arg, o.next])
     }
     let id = sh_take(w, mut c.x.r, IN_SOURCES, 1)
+    let once = path_id(w, mut c, "\u{4}$id")
     let row = std.mem.size_of<Source>() / 4 * id
-    sh_set(w.sources.cells, row, [first.to_u32(), ops.len().to_u32(), name, includes, path, c.x.r.worker])
+    sh_set(w.sources.cells, row, [first.to_u32(), ops.len().to_u32(), name, includes, path, once])
     sh_set(w.sources.cells, row + 6, digest)
-    w.sources.cells[row + 10].store(if clock { 1 } else { 0 }, .Relaxed)
+    w.sources.cells[row + 10].store(facts[3].to_u32(), .Relaxed)
     id.to_u32()
 }
 
@@ -227,70 +291,139 @@ priv fn record(mut bytes: Vec<u8>, tag: u8, path: str, digest: [u32]) {
     bytes.push_byte(tag)
     bytes.push_str(path)
     bytes.push_byte(0)
-    for d in digest {
-        for i in 0u32..4 { bytes.push_byte(((d >> (8 * i)) & 255).to_u8()) }
-    }
+    for d in digest { bytes.push_u32_le(d) }
 }
 
-// One immutable compiler, worker or binary PCH per absolute path per pool.
-// An unreadable file is never represented by an empty or previous digest.
-priv fn binary(w: Tables, mut c: Cache, path: str) -> bool needs { Pool } {
+// The number of the job that hashes a compiler, worker or binary PCH, or 0. The
+// worker that enters a job goes on to scan the headers. All others that need it
+// hash first. The memos of that scan then save them most of their own.
+priv fn binary(w: Tables, mut c: Cache, path: str) -> u32 needs { Pool } {
     let key = path_id(w, mut c, "\u{3}$path").to_u64()
-    let at = w.means[key].load(.Acquire)
-    if at == 0 {
-        let held = Pool.lock(c.x.r.fd, 1 + key, true)
-        if held != 0 { return false }
-        at = w.means[key].load(.Acquire)
-        if at == 0 {
-            let digest = [0u32, 0, 0, 0]
-            if Pool.binary(path, mut digest) == 0 {
-                at = sh_first(w.means[key], sh_list(w, mut c.x.r, digest))
-            }
+    let job = w.means[key].load(.Acquire)
+    let fresh = [0u32]
+    if job == 0 {
+        job = Pool.job(path, path_id(w, mut c, path), mut fresh)
+        if job == 0 { return 0 }
+        job = sh_first(w.means[key], job)
+    }
+    if fresh[0] == 0 { Pool.help(job, path, 0xffffffff) }
+    job
+}
+
+// Wait until another worker has the meaning of a word ready, and take tasks
+// meanwhile. Returns 0 if this worker is to find it, because nobody else does
+// or has died.
+priv fn await(w: Tables, mut c: Cache, word: u32) -> u32 needs { std.sys.Fs, Pool } {
+    let i = word.to_u64()
+    let n = 1u32
+    loop {
+        let known = w.means[i].load(.Acquire)
+        if known != 0 { return known }
+        let state = w.claims[i].load(.Acquire)
+        if state != BUSY {
+            let (_, won) = w.claims[i].compare_exchange(state, BUSY, .AcqRel, .Acquire)
+            if won { return 0 }
+            continue
         }
-        let _free = Pool.lock(c.x.r.fd, 1 + key, false)
-        if at == 0 { return false }
+        let task = Pool.pop(false)
+        if task != 0 { prepare(w, mut c, task); continue }
+        let job = Pool.open_job()
+        if job != 0 { Pool.help(job, mx_word(w, Pool.job_path(job)), 1); continue }
+        n = Pool.pause(n)
+        if n == 0 { return 0 }
     }
-    record(mut c.out, 'B', path, w.lists.rows[at.to_u64()..at.to_u64() + 4])
-    true
 }
 
-// The number of a source that some worker has read, or NONE.
-@inline
-priv fn read_already(w: Tables, mut c: Cache, mut u: Unit, path: u32) -> u32 {
-    let id = w.means[path.to_u64()].load(.Acquire)
-    if id == 0 { return NONE }
-    u.reused += 1
-    id
-}
-
-priv fn source_id(w: Tables, mut c: Cache, mut u: Unit, path: u32) -> u32 needs { std.sys.Fs, Socket, Pool } {
-    let known = read_already(w, mut c, mut u, path)
-    if known != NONE { return known }
+// The source of a path, or NONE if it cannot be read. Without wait it is 0 if
+// another worker is reading the file. Sets fresh if this one did.
+priv fn source_id(w: Tables, mut c: Cache, path: u32, wait: bool, mut fresh: bool) -> u32 needs { std.sys.Fs, Pool } {
+    let sources = if c.full { w.texts } else { w.means }
+    let known = sources[path.to_u64()].load(.Acquire)
+    if known != 0 { return known }
     // Alias paths share #pragma once identity, but __FILE__ retains the spelling.
-    let spelling = mx_word(w, path).to_owned()
-    let canonical = path_id(w, mut c, std.path.normalize(spelling))
-    // One worker reads the file. Others that need it wait for the result.
-    let lock = 1 + canonical.to_u64()
-    let _held = Pool.lock(c.x.r.fd, lock, true)
-    known = read_already(w, mut c, mut u, canonical)
-    if known == NONE {
-        let text = std.sys.Fs.read_text(spelling) catch { std.sys.IoError { .. } | std.Malformed { .. } => {
-            let _free = Pool.lock(c.x.r.fd, lock, false)
-            issue(mut u, "cannot read $spelling")
-            return NONE
-        } }
-        // #pragma once needs one number per file, even if locks do not work here.
-        known = sh_first(w.means[canonical.to_u64()], load(w, mut c, path, move text))
-        u.loaded += 1
+    let canonical = path_id(w, mut c, std.path.normalize(mx_word(w, path).to_owned()))
+    let i = canonical.to_u64()
+    if c.full {
+        known = sources[i].load(.Acquire)
+        if known == 0 {
+            let made = load(w, mut c, path)
+            if made == NONE { return NONE }
+            known = sh_first(sources[i], made)
+        }
+        sources[path.to_u64()].store(known, .Release)
+        return known
     }
-    let _free = Pool.lock(c.x.r.fd, lock, false)
+    if !wait && w.means[i].load(.Acquire) == 0 {
+        let state = w.claims[i].load(.Acquire)
+        if state == BUSY { return 0 }
+        let (_, won) = w.claims[i].compare_exchange(state, BUSY, .AcqRel, .Acquire)
+        if !won { return 0 }
+    } else { known = await(w, mut c, canonical) }
+    if known == 0 {
+        let made = load(w, mut c, path)
+        if made == NONE {
+            w.claims[i].store(0, .Release)
+            return NONE
+        }
+        // #pragma once needs one number per file, even if two workers read it.
+        known = sh_first(w.means[i], made)
+        fresh = true
+    }
     w.means[path.to_u64()].store(known, .Release)
     known
 }
 
-priv fn place_id(w: Tables, mut c: Cache, config: u32, path: u32, next: u64) -> u32 {
-    let hash = sh_mix(path.to_u64(), (config.to_u64() << 32) | next)
-    let key = [path, next.to_u32(), config]
+// Leave the files that a source includes to the other workers, whether or not
+// its conditions will select them. The scan takes the same steps later.
+priv fn spread_out(w: Tables, mut c: Cache, place: u32, source: Source, head: u32) needs { std.sys.Fs, Pool } {
+    let at = w.places.rows[place.to_u64()]
+    let first = source.first.to_u64()
+    let count = 0u32
+    let nested = 0u32
+    let guard = if source.guard != 0 { 1u32 } else { 0 }
+    for i in first..first + source.count.to_u64() {
+        let op = w.ops.rows[i]
+        if op.kind is .If | .Ifdef | .Ifndef { nested += 1 }
+        if op.kind is .Endif { nested -= 1 }
+        if op.arg == NONE || !(op.kind is .Include | .IncludeNext | .Import) { continue }
+        let kid = direct(w, mut c, op.next, at.path, if op.kind is .IncludeNext { at.next & ~FULL } else { 0 })
+        w.kids[at.kids.to_u64() + op.arg.to_u64()].store(kid, .Release)
+        let found = if kid == 1 { search(w, mut c, head, op.next) } else { kid - 2 }
+        if found == 0 { continue }
+        let path = w.places.rows[found.to_u64()].path.to_u64()
+        if w.means[path].load(.Acquire) != 0 || w.claims[path].load(.Relaxed) != 0 { continue }
+        let (_, won) = w.claims[path].compare_exchange(0, QUEUED, .AcqRel, .Acquire)
+        if won {
+            Pool.push((found.to_u64() << 32) | head.to_u64(), nested > guard)
+            count += 1
+        }
+    }
+    if count > 1 { Pool.ring(count - 1) }
+}
+
+priv fn prepare(w: Tables, mut c: Cache, task: u64) needs { std.sys.Fs, Pool } {
+    // All queued places are for directive scans, even if this worker just
+    // expanded a compiler probe or is retrying a request with __COUNTER__.
+    let full = c.full
+    c.full = false
+    let _source = enter(w, mut c, (task >> 32).to_u32(), (task & 0xffffffff).to_u32(), false)
+    c.full = full
+}
+
+// Take part in what other workers do. Work is the result of Pool.next.
+priv fn assist(w: Tables, mut c: Cache, work: i32) needs { std.sys.Fs, Pool } {
+    if work == -2 {
+        let task = Pool.pop(true)
+        if task != 0 { prepare(w, mut c, task) }
+        return
+    }
+    let job = (-2 - work).to_u32()
+    Pool.help(job, mx_word(w, Pool.job_path(job)), 4)
+}
+
+priv fn place_id(w: Tables, mut c: Cache, path: u32, next: u32) -> u32 {
+    let hash = sh_mix(path.to_u64(), next.to_u64())
+    let key = [path, next]
     let known = sh_enter(w.place_slots, hash, w.places.cells, PLACE, key, 0)
     if known != 0 { return known }
     let id = sh_take(w, mut c.x.r, IN_PLACES, 1)
@@ -298,36 +431,186 @@ priv fn place_id(w: Tables, mut c: Cache, config: u32, path: u32, next: u64) -> 
     sh_enter(w.place_slots, hash, w.places.cells, PLACE, key, id.to_u32())
 }
 
-priv fn place_at(w: Tables, mut c: Cache, config: u32, path: str, next: u64) -> u32 {
-    let id = path_id(w, mut c, path)
-    place_id(w, mut c, config, id, next)
+priv fn link_id(w: Tables, mut c: Cache, dir: u32, next: u32, mut fresh: bool) -> u32 {
+    let hash = sh_mix(dir.to_u64(), next.to_u64())
+    let known = sh_enter(w.link_slots, hash, w.links.cells, 2, [dir, next], 0)
+    if known != 0 { return known }
+    fresh = true
+    let id = sh_take(w, mut c.x.r, IN_LINKS, 1)
+    sh_set(w.links.cells, 2 * id, [dir, next])
+    sh_enter(w.link_slots, hash, w.links.cells, 2, [dir, next], id.to_u32())
+}
+
+// The number of the search list that starts at a link.
+priv fn head_id(w: Tables, mut c: Cache, link: u32) -> u32 {
+    let known = w.head_of[link.to_u64()].load(.Acquire)
+    if known != 0 { return known }
+    let id = sh_take(w, mut c.x.r, IN_HEADS, 1)
+    w.heads.cells[id].store(link, .Relaxed)
+    sh_first(w.head_of[link.to_u64()], id.to_u32())
+}
+
+priv fn name_id(w: Tables, mut c: Cache, spec: str) -> u32 {
+    let word = mx_intern(w, mut c.x.r, spec, 0, spec.len()).to_u64()
+    let known = w.means[word].load(.Acquire)
+    if known != 0 { return known }
+    let form = if spec.len() < 3 { NOTHING }
+        else if spec.starts_with("<") && spec.ends_with(">") { ANGLED }
+        else if spec.starts_with("\"") && spec.ends_with("\"") { QUOTED } else { NOTHING }
+    let file = 0u32
+    let first = 0u32
+    if form != NOTHING {
+        let text: view str = spec[1..spec.len() - 1]
+        file = mx_intern(w, mut c.x.r, spec, 1, spec.len() - 1)
+        if text.starts_with("/") { form = ROOTED } else if !text.starts_with(".") {
+            first = mx_intern(w, mut c.x.r, text, 0, std.text.find_from(text, "/", 0) ?? text.len())
+        }
+    }
+    let part = w.part_of[first.to_u64()].load(.Acquire)
+    if part == 0 { part = sh_first(w.part_of[first.to_u64()], sh_take(w, mut c.x.r, IN_PARTS, 1).to_u32()) }
+    let id = sh_take(w, mut c.x.r, IN_NAMES, 1)
+    sh_set(w.names.cells, std.mem.size_of<Name>() / 4 * id, [file, first, form, part])
+    sh_first(w.means[word], id.to_u32())
 }
 
 // Most probes along a search list miss, and one listing answers all of them.
-priv fn folder(w: Tables, mut c: Cache, dir: u32) -> u64 needs { std.sys.Fs } {
-    let i = dir.to_u64()
-    if c.folder[i] == 0 {
-        c.folder[i] = 1
-        let path = mx_word(w, dir).to_owned()
-        if (try std.sys.Fs.list(path)).ok() is .Some(entries) {
-            let names = Map.with_capacity<str, bool>(entries.len())
-            for e in entries { names.insert(e.name.clone(), true) }
-            c.folder[i] = c.folders.len().to_u32()
-            c.folders.push(names)
+priv fn listing(w: Tables, mut c: Cache, dir: u32) -> u32 needs { std.sys.Fs } {
+    let known = w.listings[dir.to_u64()].load(.Acquire)
+    if known != 0 { return known }
+    let made = 1u32
+    if (try std.sys.Fs.list(mx_word(w, dir).to_owned())).ok() is .Some(entries) {
+        let size = 4u64
+        while size < 2 * entries.len() { size *= 2 }
+        let set = Vec.filled<u32>(size + 1, 0)
+        set[0] = (size - 1).to_u32()
+        for e in entries {
+            let word = path_id(w, mut c, e.name)
+            let i = spread(word, set[0])
+            while set[1 + i] != 0 && set[1 + i] != word { i = (i + 1) & (size - 1) }
+            set[1 + i] = word
         }
+        made = sh_list(w, mut c.x.r, set)
     }
-    c.folder[i].to_u64()
+    sh_first(w.listings[dir.to_u64()], made)
 }
 
-// Whether path, which is file below dir, exists.
-priv fn present(w: Tables, mut c: Cache, dir: u32, file: str, path: str) -> bool needs { std.sys.Fs } {
-    let head = std.text.find(file, "/") ?? file.len()
-    let listed = if head == 0 || file.starts_with(".") { 1 } else { folder(w, mut c, dir) }
-    if listed == 1 { return std.sys.Fs.exists(path) ?? false }
-    if !c.folders[listed].contains_str(file[..head]) { return false }
-    if head == file.len() { return true }
-    let next = path_id(w, mut c, path[..path.len() - file.len() + head])
-    present(w, mut c, next, file[head + 1..], path)
+@inline
+@overflow(wrap)
+priv fn spread(word: u32, mask: u32) -> u64 { (((word * 0x9e3779b1) >> 12) & mask).to_u64() }
+
+@inline
+priv fn listed(w: Tables, set: u32, word: u32) -> bool {
+    let at = set.to_u64()
+    let mask = w.lists.rows[at]
+    let i = spread(word, mask)
+    loop {
+        let found = w.lists.rows[at + 1 + i]
+        if found == word { return true }
+        if found == 0 { return false }
+        i = (i + 1) & mask.to_u64()
+    }
+}
+
+// Reject missing names before constructing a long absolute path for each -I.
+priv fn probe(w: Tables, mut c: Cache, dir: u32, file: str, joined: bool) -> u32 needs { std.sys.Fs } {
+    let part = 0u64
+    let parent = dir
+    let path = ""
+    loop {
+        let end = std.text.find_from(file, "/", part) ?? file.len()
+        let set = if end == part || file.byte(part) == '.' { 1 } else { listing(w, mut c, parent) }
+        if set != 1 {
+            let word = mx_intern(w, mut c.x.r, file, part, end)
+            if !listed(w, set, word) { return 0 }
+        }
+        if part == 0 {
+            path = if joined { std.path.join(mx_word(w, dir).to_owned(), file) } else { "${mx_word(w, dir)}/$file" }
+        }
+        if set == 1 {
+            if !(std.sys.Fs.exists(path) ?? false) { return 0 }
+            break
+        }
+        if end == file.len() { break }
+        parent = path_id(w, mut c, path[..path.len() - file.len() + end])
+        part = end + 1
+    }
+    path_id(w, mut c, path)
+}
+
+/// The path of a file in a directory, or 0.
+priv fn lookup(w: Tables, mut c: Cache, dir: u32, file: u32, joined: bool) -> u32 needs { std.sys.Fs } {
+    let key = [dir, file, if joined { 1 } else { 0 }]
+    let hash = sh_mix((dir.to_u64() << 32) | file.to_u64(), key[2].to_u64())
+    let row = std.mem.size_of<Lookup>() / 4
+    let known = sh_enter(w.lookup_slots, hash, w.lookups.cells, row, key, 0)
+    if known != 0 { return w.lookups.rows[known.to_u64()].path }
+    let path = probe(w, mut c, dir, mx_word(w, file).to_owned(), joined)
+    let id = sh_take(w, mut c.x.r, IN_LOOKUPS, 1)
+    sh_set(w.lookups.cells, row * id, key)
+    w.lookups.cells[row * id + 3].store(path, .Relaxed)
+    let _row = sh_enter(w.lookup_slots, hash, w.lookups.cells, row, key, id.to_u32())
+    path
+}
+
+/// The place that a name reaches from a link on, or 0. This asks the first shorter
+/// list on its way, which answers for all lists that it ends.
+priv fn follow(w: Tables, mut c: Cache, from: u32, name: u32) -> u32 needs { std.sys.Fs } {
+    let n = w.names.rows[name.to_u64()]
+    let at = from
+    while at != LAST {
+        let shorter = if at == from { 0 } else { w.head_of[at.to_u64()].load(.Acquire) }
+        if shorter != 0 { return search(w, mut c, shorter, name) }
+        let link = w.links.rows[at.to_u64()]
+        let set = if n.first == 0 { 1 } else { listing(w, mut c, link.dir) }
+        if set == 1 || listed(w, set, n.first) {
+            let path = lookup(w, mut c, link.dir, n.file, false)
+            if path != 0 { return place_id(w, mut c, path, link.next) }
+        }
+        at = link.next
+    }
+    0
+}
+
+/// The same from the head of a search list.
+@inline
+priv fn search(w: Tables, mut c: Cache, head: u32, name: u32) -> u32 needs { std.sys.Fs } {
+    let cell = head.to_u64() * ROWS[IN_NAMES] + name.to_u64()
+    let known = w.finds.cells[cell].load(.Acquire)
+    if known != 0 { known - 1 } else { search_new(w, mut c, head, name) }
+}
+
+// Lists mostly differ in a few directories of their own. If none of those has
+// the first part of a name, the next shorter list knows the answer.
+@inline(never)
+priv fn search_new(w: Tables, mut c: Cache, head: u32, name: u32) -> u32 needs { std.sys.Fs } {
+    let n = w.names.rows[name.to_u64()]
+    let first = w.heads.rows[head.to_u64()]
+    let found = 0u32
+    if n.first == 0 { found = follow(w, mut c, first, name) } else {
+        let tail = w.tails[head.to_u64()].load(.Acquire)
+        if tail == 0 {
+            let at = w.links.rows[first.to_u64()].next
+            while at != LAST && w.head_of[at.to_u64()].load(.Acquire) == 0 { at = w.links.rows[at.to_u64()].next }
+            tail = sh_first(w.tails[head.to_u64()], if at == LAST { 1 } else { w.head_of[at.to_u64()].load(.Acquire) + 1 })
+        }
+        let cell = head.to_u64() * ROWS[IN_PARTS] + n.part.to_u64()
+        let state = w.parts[cell].load(.Acquire)
+        if state == 0 {
+            let last = if tail == 1 { LAST } else { w.heads.rows[tail.to_u64() - 1] }
+            let at = first
+            state = ABSENT
+            while at != last {
+                let set = listing(w, mut c, w.links.rows[at.to_u64()].dir)
+                if set == 1 || listed(w, set, n.first) { state = PRESENT; break }
+                at = w.links.rows[at.to_u64()].next
+            }
+            w.parts[cell].store(state, .Release)
+        }
+        if state == PRESENT { found = follow(w, mut c, first, name) }
+        else if tail != 1 { found = search(w, mut c, tail - 1, name) }
+    }
+    w.finds.cells[head.to_u64() * ROWS[IN_NAMES] + name.to_u64()].store(found + 1, .Release)
+    found
 }
 
 priv fn parent_id(w: Tables, mut c: Cache, path: u32) -> u32 {
@@ -339,56 +622,40 @@ priv fn parent_id(w: Tables, mut c: Cache, path: u32) -> u32 {
     id
 }
 
-/// The place an include reaches, or 0.
-priv fn locate(w: Tables, mut c: Cache, config: u32, spec: str, parent: u32, start: u64) -> u32 needs { std.sys.Fs } {
-    let local = spec.starts_with("\"") && start == 0
-    let dir = if local { parent_id(w, mut c, parent) } else { NONE }
-    let word = mx_intern(w, mut c.x.r, spec, 0, spec.len())
-    let hash = sh_mix((dir.to_u64() << 32) | word.to_u64(), (config.to_u64() << 32) | start)
-    let key = [config, start.to_u32(), word, dir]
-    let known = sh_enter(w.lookup_slots, hash, w.lookups.cells, 6, key, 0)
-    if known != 0 {
-        let it = w.lookups.rows[known.to_u64()]
-        if it.owner != c.x.r.worker { c.peers[2] += 1 }
-        return it.place
+// The part of a search that no search list changes. from is the link of an
+// include_next, or 0. Returns the place plus 2, or 1 to search from the head.
+priv fn direct(w: Tables, mut c: Cache, name: u32, parent: u32, from: u32) -> u32 needs { std.sys.Fs } {
+    let n = w.names.rows[name.to_u64()]
+    if n.form == NOTHING { return 2 }
+    if n.form == ROOTED {
+        let file = mx_word(w, n.file).to_owned()
+        return if std.sys.Fs.exists(file) ?? false { place_id(w, mut c, n.file, 0) + 2 } else { 2 }
     }
-    let found = 0u32
-    if spec.len() >= 3 && ((spec.starts_with("<") && spec.ends_with(">")) ||
-                            (spec.starts_with("\"") && spec.ends_with("\""))) {
-        let file = spec[1..spec.len() - 1].clone()
-        let rooted = file.starts_with("/")
-        if rooted {
-            if std.sys.Fs.exists(file) ?? false { found = place_at(w, mut c, config, file, 0) }
-        } else if local {
-            let base = mx_word(w, dir).to_owned()
-            let path = std.path.join(base, file)
-            if present(w, mut c, dir, file, path) { found = place_at(w, mut c, config, path, 0) }
-        }
-        if found == 0 && !rooted {
-            let g = w.configs.rows[config.to_u64()]
-            for i in start..(g.forced - g.dirs).to_u64() {
-                let d = w.lists.rows[g.dirs.to_u64() + i]
-                let path = "${mx_word(w, d)}/$file"
-                if present(w, mut c, d, file, path) {
-                    found = place_at(w, mut c, config, path, i + 1)
-                    break
-                }
-            }
-        }
+    if from != 0 { return follow(w, mut c, from, name) + 2 }
+    if n.form == QUOTED {
+        let dir = parent_id(w, mut c, parent)
+        let path = lookup(w, mut c, dir, n.file, true)
+        if path != 0 { return place_id(w, mut c, path, 0) + 2 }
     }
-    let id = sh_take(w, mut c.x.r, IN_LOOKUPS, 1)
-    sh_set(w.lookups.cells, 6 * id, key)
-    sh_set(w.lookups.cells, 6 * id + 4, [found, c.x.r.worker])
-    let _row = sh_enter(w.lookup_slots, hash, w.lookups.cells, 6, key, id.to_u32())
-    found
+    1
 }
 
-priv fn dependency(w: Tables, mut c: Cache, path: u32) {
+/// The place an operand reaches, or 0. kid is what direct() has returned.
+@inline
+priv fn reach(w: Tables, mut c: Cache, u: Unit, name: u32, kid: u32) -> u32 needs { std.sys.Fs } {
+    if kid != 1 { return kid - 2 }
+    note(mut c, ON_NAME | name, 0)
+    search(w, mut c, u.head, name)
+}
+
+@inline
+priv fn dependency(mut c: Cache, path: u32) {
     let i = path.to_u64()
+    note(mut c, ON_PATH | path, 0)
     if c.seen[i] != c.request {
         c.seen[i] = c.request
-        c.deps.push_str(" \\\n  ")
-        c.deps.push_str(mx_word(w, path))
+        c.order[c.count] = path
+        c.count += 1
     }
 }
 
@@ -412,17 +679,29 @@ priv fn features(w: Tables, mut c: Cache, u: Unit, move value: str, place: u32, 
                 let result: i64 = if op == "__has_include" || op == "__has_include_next" {
                     query = true
                     let at = w.places.rows[place.to_u64()]
-                    let start = if op == "__has_include_next" { at.next.to_u64() } else { 0 }
-                    let found = locate(w, mut c, u.config, arg, at.path, start)
+                    let from = if op == "__has_include_next" { at.next & ~FULL } else { 0 }
+                    if op == "__has_include_next" { note(mut c, ON_NEXT, 0) }
+                    let name = name_id(w, mut c, arg)
+                    let kid = direct(w, mut c, name, at.path, from)
+                    let found = reach(w, mut c, u, name, kid)
                     if c.fingerprint {
                         c.out.push_byte(if found == 0 { 'N' } else { 'Y' })
                         if found != 0 { c.out.push_str(mx_word(w, w.places.rows[found.to_u64()].path)) }
                         c.out.push_byte(0)
                     }
-                    if found == 0 { 0 } else { dependency(w, mut c, w.places.rows[found.to_u64()].path); 1 }
+                    if found == 0 { 0 } else { dependency(mut c, w.places.rows[found.to_u64()].path); 1 }
                 } else {
+                    let modes = [mx_live(c.x, MX_CPP) != 0, mx_live(c.x, MX_CONCEPTS) != 0, mx_live(c.x, MX_STRICT) != 0]
+                    let answer = prof_feature_mode(u.abi, op, arg, modes[0], modes[1], modes[2])
                     for word in [MX_CPP, MX_CONCEPTS, MX_STRICT] { mx_consult(mut c.x, word) }
-                    prof_feature_mode(op, arg, mx_live(c.x, MX_CPP) != 0, mx_live(c.x, MX_CONCEPTS) != 0, mx_live(c.x, MX_STRICT) != 0)
+                    // Most answers are the same for all targets.
+                    for abi in ABIS {
+                        if abi != u.abi && prof_feature_mode(abi, op, arg, modes[0], modes[1], modes[2]) != answer {
+                            mx_consult(mut c.x, MX_ABI)
+                            break
+                        }
+                    }
+                    answer
                 }
                 let suffix = if result > 1 { "L" } else { "" }
                 value = "${value[0..pos]}$result$suffix${tail[end + 1..tail.len()]}"
@@ -474,10 +753,9 @@ priv fn has_operator(text: str) -> bool { text.contains("__has_") || text.contai
 // Tables.lists, how many, and two bits. A raw block can contain operators that
 // work on text, so it cannot be copied through even when no name is defined.
 // The cell is 0 until some worker reaches the block. The second cell leads to
-// the latest result. It also records whether a plain copy has gone out.
+// the latest result.
 priv const SCANNED: u64 = 1
 priv const RAW: u64 = 2
-priv const SEEN: u64 = 1 << 32
 
 // Find a result that still holds. Leaves the live macros of the block in x.live.
 priv fn recall(w: Tables, mut c: Cache, block: u64, scan: u64) -> u32 {
@@ -535,12 +813,12 @@ priv fn remember(w: Tables, mut c: Cache, block: u64, truth: bool) {
     sh_set(w.lists.cells, key, c.x.live)
     sh_set(w.lists.cells, key + live, c.x.uses)
     let id = sh_take(w, mut c.x.r, IN_VARIANTS, 1)
-    let row = 8 * id
+    let row = std.mem.size_of<Variant>() / 4 * id
     sh_set(w.variants.cells, row, [
-        next.to_u32(), key.to_u32(), live.to_u32(), (uses / 2).to_u32(), at, end, if truth { 1 } else { 0 }, c.x.r.worker,
+        next.to_u32(), key.to_u32(), live.to_u32(), (uses / 2).to_u32(), at, end, if truth { 1 } else { 0 },
     ])
     loop {
-        let (found, stored) = w.blocks[2 * block + 1].compare_exchange(next, (next & SEEN) | id, .AcqRel, .Acquire)
+        let (found, stored) = w.blocks[2 * block + 1].compare_exchange(next, id, .AcqRel, .Acquire)
         if stored { return }
         next = found
         if recall(w, mut c, block, scan) != 0 { return }
@@ -573,32 +851,54 @@ priv fn evaluate(w: Tables, mut c: Cache, op: Op, path: u32, cond: bool, memo: b
     mx_run(w, mut c.x, text, mx_word(w, path), op.line.to_u64(), jumps, memo && !cond)
 }
 
+// Note the names of a block and what else its result depends on.
+priv fn consulted(w: Tables, mut c: Cache, scan: u64, uses: [u32]) {
+    let from = scan >> 32
+    for word in w.lists.rows[from..from + ((scan & 0xffffffff) >> 2)] { c.log.push((ON_READ | word, mx_live(c.x, word))) }
+    let k = 0u64
+    while k < uses.len() {
+        c.log.push((ON_READ | uses[k], uses[k + 1]))
+        k += 2
+    }
+}
+
 priv fn condition(w: Tables, mut c: Cache, mut u: Unit, pc: u64, place: u32) -> bool needs { std.sys.Fs, Socket } {
     let op = w.ops.rows[pc]
-    if op.kind is .Ifdef | .Elifdef { return mx_live(c.x, op.arg) != 0 }
-    if op.kind is .Ifndef | .Elifndef { return mx_live(c.x, op.arg) == 0 }
+    if op.kind is .Ifdef | .Elifdef | .Ifndef | .Elifndef {
+        let live = mx_live(c.x, op.arg)
+        note(mut c, ON_READ | op.arg, live)
+        return (live != 0) == (op.kind is .Ifdef | .Elifdef)
+    }
     let block = op.arg.to_u64()
-    if c.memo {
-        let scan = w.blocks[2 * block].load(.Acquire)
-        let known = if scan != 0 { recall(w, mut c, block, scan) } else { 0 }
-        if known != 0 {
-            let it = w.variants.rows[known.to_u64()]
-            if it.owner != c.x.r.worker { c.peers[1] += 1 }
-            return it.truth
+    let scan = w.blocks[2 * block].load(.Acquire)
+    let known = if scan != 0 { recall(w, mut c, block, scan) } else { 0 }
+    if known != 0 {
+        let it = w.variants.rows[known.to_u64()]
+        if c.recording {
+            let uses = it.key.to_u64() + it.live.to_u64()
+            consulted(w, mut c, scan, w.lists.rows[uses..uses + 2 * it.uses.to_u64()])
         }
+        return it.truth
     }
     let path = w.places.rows[place.to_u64()].path
     let counter = c.x.counter
-    let query = w.sources.rows[w.means[path.to_u64()].load(.Acquire).to_u64()].spelling != path
-    let changed = evaluate(w, mut c, op, path, true, c.memo)
+    let query = w.sources.rows[w.places.rows[place.to_u64()].source.to_u64()].spelling != path
+    let changed = evaluate(w, mut c, op, path, true, true)
+    // Earlier ordinary text may have advanced __COUNTER__. Don't choose a
+    // branch or cache its result until we have expanded that text too.
+    if u.directives_only && counter != c.x.counter { u.retry = true; return true }
     let raw = if changed { c.x.out.clone() } else { op_text(w, op).to_owned() }
     let value = features(w, mut c, u, move raw, place, mut query)
+    if c.recording {
+        let uses = c.x.uses.clone()
+        consulted(w, mut c, w.blocks[2 * block].load(.Acquire), uses)
+    }
     let number = eval_if(value) catch { std.Malformed { .. } => {
         let kind = if op.kind is .If { "if" } else { "elif" }
         issue(mut u, "${mx_word(w, path)}:${op.line}: #$kind ${op_text(w, op)} => $value")
         return false
     } }
-    if c.memo && !query && counter == c.x.counter { remember(w, mut c, block, number != 0) }
+    if !query && counter == c.x.counter { remember(w, mut c, block, number != 0) }
     number != 0
 }
 
@@ -618,21 +918,15 @@ priv fn replay(w: Tables, mut c: Cache, from: u64, to: u64, at: u64, end: u64) {
 priv fn emit(w: Tables, mut c: Cache, mut u: Unit, op: Op, place: u32, alias: bool) needs { std.sys.Fs, Socket } {
     let from = op.at.to_u64()
     let to = op.end.to_u64()
-    let memo = c.memo && !alias
+    let memo = !alias
     let block = op.arg.to_u64()
     let scan = if memo { w.blocks[2 * block].load(.Acquire) } else { 0 }
     if scan != 0 {
         let known = recall(w, mut c, block, scan)
         let plain = c.x.live.is_empty() && scan & RAW == 0
         if known != 0 || plain {
-            let before = c.out.len()
             let it = w.variants.rows[known.to_u64()]
             if !c.fingerprint { replay(w, mut c, from, to, it.at.to_u64(), it.end.to_u64()) }
-            if known != 0 || !first_copy(w, block) {
-                u.hits += 1
-                u.saved += c.out.len() - before
-                if known != 0 && it.owner != c.x.r.worker { c.peers[1] += 1 }
-            } else { u.misses += 1 }
             return
         }
     }
@@ -643,7 +937,6 @@ priv fn emit(w: Tables, mut c: Cache, mut u: Unit, op: Op, place: u32, alias: bo
         issue(mut u, "${mx_word(w, path)}:${op.line}: expansion limit")
         return
     }
-    u.misses += 1
     let query = false
     let special = if changed { c.x.out.contains("_Pragma") || has_operator(c.x.out) }
                   else { w.text[from..to].contains("_Pragma") || has_operator(w.text[from..to]) }
@@ -662,15 +955,9 @@ priv fn emit(w: Tables, mut c: Cache, mut u: Unit, op: Op, place: u32, alias: bo
     if !c.fingerprint {
         if changed { c.out.push_str(c.x.out) } else { c.out.push_str(w.text[from..to]) }
     }
-    if !memo { return }
-    if c.x.live.is_empty() && !special { let _first = first_copy(w, block) }
-    else if counter == c.x.counter && !query { remember(w, mut c, block, false) }
-}
-
-// Whether no worker has copied the block out before. That copy counts as a miss.
-@inline
-priv fn first_copy(w: Tables, block: u64) -> bool {
-    w.blocks[2 * block + 1].load(.Relaxed) & SEEN == 0 && w.blocks[2 * block + 1].fetch_or(SEEN, .Relaxed) & SEEN == 0
+    if memo && (special || !c.x.live.is_empty()) && counter == c.x.counter && !query {
+        remember(w, mut c, block, false)
+    }
 }
 
 // The first op of the next branch to take, after the condition at pc failed.
@@ -694,53 +981,337 @@ priv fn marker(w: Tables, mut c: Cache, line: u64, path: u32, flag: str) {
     c.out.push_str(flag)
 }
 
-// Find the source of a place, and make cells for its includes.
+// Find the source of a place, and make cells for its includes. Returns NONE if
+// it cannot be read, or 0 as source_id does.
 @inline(never)
-priv fn enter(w: Tables, mut c: Cache, mut u: Unit, place: u32, path: u32) -> u32 needs { Socket, std.sys.Fs, Pool } {
-    let id = source_id(w, mut c, mut u, path)
-    if id == NONE { return NONE }
-    let source = w.sources.rows[id.to_u64()]
+priv fn enter(w: Tables, mut c: Cache, place: u32, head: u32, wait: bool) -> u32 needs { std.sys.Fs, Pool } {
     let cell = PLACE * place.to_u64()
+    let path = w.places.rows[place.to_u64()].path
+    let fresh = false
+    let id = source_id(w, mut c, path, wait, mut fresh)
+    if id == NONE || id == 0 { return id }
+    let source = w.sources.rows[id.to_u64()]
     if source.includes != 0 {
         let kids = sh_take(w, mut c.x.r, IN_KIDS, source.includes.to_u64())
         let _first = sh_first(w.places.cells[cell + KIDS], kids.to_u32())
     }
-    w.places.cells[cell + GUARD].store(source.guard, .Relaxed)
+    let bytes: Vec<u8> = []
+    record(mut bytes, 'S', mx_word(w, path), source.digest)
+    let digest = [0u32, 0, 0, 0]
+    Pool.hash(bytes, mut digest)
+    sh_set(w.places.cells, cell + DIGEST, digest)
     w.places.cells[cell + SOURCE].store(id, .Release)
+    if fresh && source.includes != 0 && c.x.r.fd >= 0 { spread_out(w, mut c, place, source, head) }
     id
 }
 
+// Take or skip a file, and add what it did to the fingerprint: S and its digest
+// if it was skipped, or M and the hash of its digest and all that it reached.
+// Whether that came from a memo makes no difference to the fingerprint.
 priv fn visit(w: Tables, mut c: Cache, mut u: Unit, place: u32, depth: u64) needs { Socket, std.sys.Fs, Pool } {
     let cell = PLACE * place.to_u64()
     let path = w.places.rows[place.to_u64()].path
     if depth > 160 { issue(mut u, "include recursion: ${mx_word(w, path)}"); return }
+    u.deepest = std.num.max(u.deepest, depth)
+    u.steps += 1
     let id = w.places.cells[cell + SOURCE].load(.Acquire)
-    if id != 0 { u.reused += 1 } else {
-        id = enter(w, mut c, mut u, place, path)
-        if id == NONE { return }
+    if id == 0 {
+        id = enter(w, mut c, place, u.head, true)
+        if id == NONE { issue(mut u, "cannot read ${mx_word(w, path)}"); return }
     }
     let source = w.sources.rows[id.to_u64()]
-    if c.fingerprint {
-        if source.volatile_time { issue(mut u, "volatile clock macro in ${mx_word(w, path)}"); return }
-        record(mut c.out, 'S', mx_word(w, path), source.digest)
+    let digest = w.places.rows[place.to_u64()].digest
+    if c.fingerprint && source.volatile_time { issue(mut u, "volatile clock macro in ${mx_word(w, path)}"); return }
+    // The source of the request is met once. Everything below it can recur.
+    let outer = c.recording
+    let memo = u.directives_only && (depth > 0 || u.forced)
+    if memo { c.recording = true }
+    let from = c.log.len()
+    let skip = mx_live(c.x, source.once) != 0
+    note(mut c, ON_READ | source.once, mx_live(c.x, source.once))
+    if !skip {
+        dependency(mut c, path)
+        skip = mx_live(c.x, source.guard) != 0
+        note(mut c, ON_READ | source.guard, mx_live(c.x, source.guard))
     }
-    if c.once[id.to_u64()] == c.request { return }
-    dependency(w, mut c, path)
-    let at = w.places.rows[place.to_u64()]
-    if mx_live(c.x, at.guard) != 0 { return }
-    if source.owner != c.x.r.worker { c.peers[0] += 1 }
+    if skip {
+        if c.fingerprint { seal(mut c, 'S', digest) }
+        if memo { c.recording = outer; if !outer { c.log.clear() } }
+        return
+    }
+    if memo {
+        let known = recollect(w, mut c, u, place, depth)
+        if known != 0 {
+            let it = w.memos.rows[known.to_u64()]
+            u.deepest = std.num.max(u.deepest, depth + it.height.to_u64())
+            seal(mut c, 'M', it.hash)
+            c.log.truncate(from)
+            c.recording = outer
+            note(mut c, ON_MEMO | known, 0)
+            return
+        }
+    }
+    let start = c.out.len()
+    if c.fingerprint { for d in digest { c.out.push_u32_le(d) } }
+    let steps = u.steps
+    let deepest = u.deepest
+    let errors = u.errors
+    u.deepest = depth
+    walk(w, mut c, mut u, place, path, source, depth)
+    let height = u.deepest - depth
+    u.deepest = std.num.max(u.deepest, deepest)
+    if !c.fingerprint { return }
+    let hash = [0u32, 0, 0, 0]
+    Pool.hash(c.out[start..], mut hash)
+    c.out.truncate(start)
+    seal(mut c, 'M', hash)
+    if memo {
+        c.recording = outer
+        let made = if u.errors == errors && !u.retry && u.steps - steps >= MEMO_STEPS {
+            memorize(w, mut c, u, place, from, height, hash)
+        } else { 0 }
+        if !outer { c.log.clear() } else if made != 0 {
+            c.log.truncate(from)
+            c.log.push((ON_MEMO | made, 0))
+        }
+    }
+}
+
+@inline
+priv fn seal(mut c: Cache, tag: u8, digest: [u32]) {
+    c.out.push_byte(tag)
+    for d in digest { c.out.push_u32_le(d) }
+}
+
+// Find a result of the place that holds now, and repeat its effect.
+priv fn recollect(w: Tables, mut c: Cache, u: Unit, place: u32, depth: u64) -> u32 needs { std.sys.Fs, Pool } {
+    let m = w.memo_of[w.places.rows[place.to_u64()].path.to_u64()].load(.Acquire)
+    while m != 0 {
+        let cell = MEMO * m.to_u64()
+        if mx_live(c.x, w.memos.cells[cell + MEMO_HINT].load(.Relaxed)) != w.memos.cells[cell + MEMO_HINT + 1].load(.Relaxed) {
+            m = w.memos.cells[cell].load(.Relaxed)
+            continue
+        }
+        let it = w.memos.rows[m.to_u64()]
+        if (it.exact == 0 || it.exact == place) && holds(w, mut c, u, m, it, depth) {
+            let at = (it.at + 2 * it.reads).to_u64()
+            let paths = at + 2 * it.writes.to_u64()
+            Pool.assign(mut c.x.defs, w.lists.rows[at..paths])
+            c.count = Pool.gather(mut c.seen, c.request, w.lists.rows[paths..paths + it.paths.to_u64()], mut c.order, c.count)
+            return m
+        }
+        m = it.next
+    }
+    0
+}
+
+@inline
+priv fn holds(w: Tables, mut c: Cache, u: Unit, m: u32, it: Memo, depth: u64) -> bool needs { std.sys.Fs, Pool } {
+    let cell = MEMO * m.to_u64()
+    let at = it.at.to_u64()
+    let reads = it.reads.to_u64()
+    let differs = Pool.differs(c.x.defs, w.lists.rows[at..at + 2 * reads])
+    if differs != reads {
+        // Another worker may store half of its pair here. That can only make
+        // this result look unusable.
+        sh_set(w.memos.cells, cell + MEMO_HINT, w.lists.rows[at + 2 * differs..at + 2 * differs + 2])
+        return false
+    }
+    if depth + it.height.to_u64() > 160 { return false }
+    let names = at + 2 * (it.reads + it.writes).to_u64() + it.paths.to_u64()
+    let imports = names + it.names.to_u64()
+    for i in 0..it.imports.to_u64() {
+        let met = c.seen[w.lists.rows[imports + 2 * i].to_u64()] == c.request
+        if met != (w.lists.rows[imports + 2 * i + 1] != 0) { return false }
+    }
+    if it.head == u.head || it.names == 0 { return true }
+    let known = u.head < MEMO_HEADS
+    let good = cell + MEMO_GOOD + (u.head / 32).to_u64()
+    let bit = 1u32 << (u.head % 32)
+    if known && w.memos.cells[good].load(.Relaxed) & bit != 0 { return true }
+    for name in w.lists.rows[names..imports] {
+        let one = search(w, mut c, u.head, name)
+        let two = search(w, mut c, it.head, name)
+        if one != two && (it.exact != 0 || w.places.rows[one.to_u64()].path != w.places.rows[two.to_u64()].path) { return false }
+    }
+    if known { let _old = w.memos.cells[good].fetch_or(bit, .Relaxed) }
+    true
+}
+
+@inline
+priv fn read_first(mut d: Digest, word: u32, value: u32) {
+    if d.words[word.to_u64()] < d.round {
+        d.words[word.to_u64()] = d.round
+        d.read.push(word)
+        d.read.push(value)
+    }
+}
+
+@inline
+priv fn write_first(mut d: Digest, word: u32) {
+    if d.words[word.to_u64()] != d.round + 1 {
+        d.words[word.to_u64()] = d.round + 1
+        d.written.push(word)
+        d.written.push(0)
+    }
+}
+
+@inline
+priv fn meet_first(mut d: Digest, path: u32) {
+    if d.paths[path.to_u64()] != d.round {
+        d.paths[path.to_u64()] = d.round
+        d.met.push(path)
+    }
+}
+
+@inline
+priv fn name_first(mut d: Digest, name: u32) {
+    if d.names[name.to_u64()] != d.round {
+        d.names[name.to_u64()] = d.round
+        d.named.push(name)
+    }
+}
+
+@inline
+priv fn import_first(mut d: Digest, path: u32, met: u32) {
+    if d.paths[path.to_u64()] != d.round {
+        d.imported.push(path)
+        d.imported.push(met)
+    }
+}
+
+// Turn the log of a visit that just ended into a result. Returns its number, or
+// 0 if the place has enough of them.
+priv fn memorize(w: Tables, mut c: Cache, u: Unit, place: u32, from: u64, height: u64, hash: [u32]) -> u32 {
+    let path = w.places.rows[place.to_u64()].path.to_u64()
+    let next = w.memo_of[path].load(.Acquire)
+    if w.memos.rows[next.to_u64()].count >= MEMO_VARIANTS { return 0 }
+    // Most of a result often comes from one file below that has its own. Then
+    // this one would take much memory to save few steps.
+    let walks = w.walks[path].fetch_add(1, .Relaxed)
+    if walks < MEMO_FIRST { return 0 }
+    let enough = MEMO_RATIO * (c.log.len() - from)
+    for k in from..c.log.len() {
+        if c.log[k].0 & ON_KIND == ON_MEMO {
+            let it = w.memos.rows[(c.log[k].0 & ~ON_KIND).to_u64()]
+            if (2 * (it.reads + it.writes + it.imports) + it.paths + it.names).to_u64() > enough { return 0 }
+        }
+    }
+    c.sum.round += 2
+    c.sum.read.clear()
+    c.sum.written.clear()
+    c.sum.met.clear()
+    c.sum.named.clear()
+    c.sum.imported.clear()
+    let exact = false
+    for k in from..c.log.len() {
+        let (what, value) = c.log[k]
+        let i = what & ~ON_KIND
+        let kind = what & ON_KIND
+        if kind == ON_READ { read_first(mut c.sum, i, value) }
+        else if kind == ON_WRITE { write_first(mut c.sum, i) }
+        else if kind == ON_PATH { meet_first(mut c.sum, i) }
+        else if kind == ON_NAME { name_first(mut c.sum, i) }
+        else if kind == ON_IMPORT { import_first(mut c.sum, i, value) }
+        else if kind == ON_NEXT { exact = true }
+        else {
+            let it = w.memos.rows[i.to_u64()]
+            exact = exact || it.exact != 0
+            let at = it.at.to_u64()
+            let writes = at + 2 * it.reads.to_u64()
+            let paths = writes + 2 * it.writes.to_u64()
+            let names = paths + it.paths.to_u64()
+            let imports = names + it.names.to_u64()
+            while at < writes {
+                read_first(mut c.sum, w.lists.rows[at], w.lists.rows[at + 1])
+                at += 2
+            }
+            while at < paths {
+                write_first(mut c.sum, w.lists.rows[at])
+                at += 2
+            }
+            while imports < names + (it.names + 2 * it.imports).to_u64() {
+                import_first(mut c.sum, w.lists.rows[imports], w.lists.rows[imports + 1])
+                imports += 2
+            }
+            for path in w.lists.rows[paths..names] { meet_first(mut c.sum, path) }
+            for name in w.lists.rows[names..names + it.names.to_u64()] { name_first(mut c.sum, name) }
+        }
+    }
+    let k = 0u64
+    while k < c.sum.written.len() {
+        c.sum.written[k + 1] = mx_live(c.x, c.sum.written[k])
+        k += 2
+    }
+    // Workers often walk through the same files at once.
+    let m = next
+    while m != 0 {
+        let it = w.memos.rows[m.to_u64()]
+        let at = it.at.to_u64()
+        if it.hash == hash && it.head == u.head && (it.exact != 0) == exact && w.lists.rows[at..at + 2 * it.reads.to_u64()] == c.sum.read.view_of() { return m }
+        m = it.next
+    }
+    let size = c.sum.read.len() + c.sum.written.len() + c.sum.met.len() + c.sum.named.len() + c.sum.imported.len()
+    let at = sh_take(w, mut c.x.r, IN_LISTS, size)
+    let to = at
+    sh_set(w.lists.cells, to, c.sum.read)
+    to += c.sum.read.len()
+    sh_set(w.lists.cells, to, c.sum.written)
+    to += c.sum.written.len()
+    sh_set(w.lists.cells, to, c.sum.met)
+    to += c.sum.met.len()
+    sh_set(w.lists.cells, to, c.sum.named)
+    to += c.sum.named.len()
+    sh_set(w.lists.cells, to, c.sum.imported)
+    let id = sh_take(w, mut c.x.r, IN_MEMOS, 1)
+    let row = MEMO * id
+    sh_set(w.memos.cells, row, [
+        next, 0, 0, if exact { place } else { 0 }, at.to_u32(), (c.sum.read.len() / 2).to_u32(), (c.sum.written.len() / 2).to_u32(),
+        c.sum.met.len().to_u32(), c.sum.named.len().to_u32(), (c.sum.imported.len() / 2).to_u32(), u.head, height.to_u32(),
+        hash[0], hash[1], hash[2], hash[3],
+    ])
+    loop {
+        w.memos.cells[row + MEMO_COUNT].store(w.memos.rows[next.to_u64()].count + 1, .Relaxed)
+        let (found, stored) = w.memo_of[path].compare_exchange(next, id.to_u32(), .AcqRel, .Acquire)
+        if stored { return id.to_u32() }
+        next = found
+        w.memos.cells[row].store(next, .Relaxed)
+    }
+}
+
+// The operand of an include that is not literal.
+priv fn computed(w: Tables, mut c: Cache, op: Op) -> str {
+    let text = op_text(w, op).to_owned()
+    c.names.clear()
+    mx_scan(w, mut c.x, text, false, true, mut c.names)
+    let names = c.names.clone()
+    for word in names { note(mut c, ON_READ | word, mx_live(c.x, word)) }
+    let changed = mx_run(w, mut c.x, text, "", 1, [], false)
+    let k = 0u64
+    while k < c.x.uses.len() {
+        note(mut c, ON_READ | c.x.uses[k], c.x.uses[k + 1])
+        k += 2
+    }
+    std.text.trim(if changed { c.x.out.clone() } else { move text })
+}
+
+priv fn walk(w: Tables, mut c: Cache, mut u: Unit, place: u32, path: u32, source: Source, depth: u64) needs { Socket, std.sys.Fs, Pool } {
     // File transitions are part of the object key. sccache also reads these
     // markers when assembling a direct-mode manifest.
     if !c.fingerprint { marker(w, mut c, 1, path, if depth == 0 { "\"\n" } else { "\" 1\n" }) }
+    let at = w.places.rows[place.to_u64()]
     let alias = path != source.spelling
     let first = source.first.to_u64()
     let pc = first
     let end = pc + source.count.to_u64()
-    while pc < end {
+    while pc < end && !u.retry {
         let op = w.ops.rows[pc]
+        u.steps += 1
         match op.kind {
             .Text => {
-                emit(w, mut c, mut u, op, place, alias)
+                // The raw file digest already covers ordinary text. Only
+                // directives choose which other inputs enter a fingerprint.
+                if !u.directives_only { emit(w, mut c, mut u, op, place, alias) }
                 if !c.fingerprint {
                     c.out.push_byte(10)
                     if c.out.len() >= PIECE { flush(mut c, mut u) }
@@ -755,33 +1326,41 @@ priv fn visit(w: Tables, mut c: Cache, mut u: Unit, place: u32, depth: u64) need
                 pc = first + op.next.to_u64()
                 continue
             },
-            .Define => mx_assign(mut c.x, op.next, op.arg),
-            .Undef => mx_assign(mut c.x, op.arg, 0),
+            .Define => change(mut c, op.next, op.arg),
+            .Undef => change(mut c, op.arg, 0),
             .Include | .IncludeNext | .Import => {
                 let slot = at.kids.to_u64() + op.arg.to_u64()
-                let found = if op.arg != NONE { w.kids[slot].load(.Acquire) } else { 0 }
-                if found == 0 {
-                    let start = if op.kind is .IncludeNext { at.next.to_u64() } else { 0 }
-                    let spec = op_text(w, op).to_owned()
-                    if op.arg == NONE { spec = std.text.trim(expand(w, mut c.x, spec)) }
-                    found = locate(w, mut c, u.config, spec, path, start) + 1
-                    if op.arg != NONE { w.kids[slot].store(found, .Release) }
-                    if found == 1 { issue(mut u, "${mx_word(w, path)}:${op.line}: cannot find $spec") }
-                } else if found == 1 {
-                    issue(mut u, "${mx_word(w, path)}:${op.line}: cannot find ${op_text(w, op)}")
+                let kid = if op.arg != NONE { w.kids[slot].load(.Acquire) } else { 0 }
+                let name = op.next
+                if op.kind is .IncludeNext { note(mut c, ON_NEXT, 0) }
+                if kid == 0 {
+                    let from = if op.kind is .IncludeNext { at.next & ~FULL } else { 0 }
+                    if op.arg == NONE {
+                        let spec = computed(w, mut c, op)
+                        if u.directives_only && c.x.counter != 0 { u.retry = true; return }
+                        name = name_id(w, mut c, spec)
+                    }
+                    kid = direct(w, mut c, name, path, from)
+                    if op.arg != NONE { w.kids[slot].store(kid, .Release) }
                 }
+                let found = reach(w, mut c, u, name, kid)
+                if found == 0 { issue(mut u, "${mx_word(w, path)}:${op.line}: cannot find ${op_text(w, op)}") }
                 let before = u.sent + c.out.len()
-                if found != 1 {
-                    let target = w.places.rows[(found - 1).to_u64()].path
-                    if !(op.kind is .Import) { visit(w, mut c, mut u, found - 1, depth + 1) } else {
-                        if c.seen[target.to_u64()] != c.request { visit(w, mut c, mut u, found - 1, depth + 1) }
-                        let imported = source_id(w, mut c, mut u, target)
-                        if imported != NONE { c.once[imported.to_u64()] = c.request }
+                if found != 0 {
+                    let target = w.places.rows[found.to_u64()].path
+                    if c.full { found = place_id(w, mut c, target, w.places.rows[found.to_u64()].next | FULL) }
+                    if !(op.kind is .Import) { visit(w, mut c, mut u, found, depth + 1) } else {
+                        let met = c.seen[target.to_u64()] == c.request
+                        note(mut c, ON_IMPORT | target, if met { 1 } else { 0 })
+                        if !met { visit(w, mut c, mut u, found, depth + 1) }
+                        let fresh = false
+                        let imported = source_id(w, mut c, target, true, mut fresh)
+                        if imported != NONE { change(mut c, w.sources.rows[imported.to_u64()].once, 1) }
                     }
                 }
                 if !c.fingerprint && before != u.sent + c.out.len() { marker(w, mut c, op.line.to_u64() + 1, path, "\" 2\n") }
             },
-            .Once => c.once[id.to_u64()] = c.request,
+            .Once => change(mut c, source.once, 1),
             .Pragma => if !c.fingerprint { c.out.push_str(op_text(w, op)) },
             .Error => issue(mut u, "${mx_word(w, path)}:${op.line}: ${op_text(w, op)}"),
             .Unmatched => {
@@ -795,24 +1374,45 @@ priv fn visit(w: Tables, mut c: Cache, mut u: Unit, place: u32, depth: u64) need
     }
 }
 
+// The macros that a target defines, in Tables.lists: the number of cells that
+// follow, then (word, macro) pairs. Few arguments decide about them, so that most
+// sets of flags share these.
+priv fn target_id(w: Tables, mut c: Cache, mode: Mode, abi: Abi, cpp: bool) -> u32 {
+    let key = "\u{5}$abi $cpp $mode"
+    let name = mx_intern(w, mut c.x.r, key, 0, key.len()).to_u64()
+    let known = w.means[name].load(.Acquire)
+    if known != 0 { return known }
+    let target = Map.with_capacity<str, str>(600)
+    target_defs(mut target, mode, abi)
+    // These operators are visible to #ifdef but must survive macro expansion.
+    for name in ["__has_include_next", "__has_include", "__has_cpp_attribute", "__has_c_attribute",
+        "__has_builtin", "__has_constexpr_builtin", "__has_attribute", "__has_feature", "__has_extension",
+        "__has_declspec_attribute", "__has_warning", "__is_identifier", "__LINE__", "__FILE__", "__COUNTER__"] {
+        if (cpp && name == "__has_c_attribute") || (!cpp && name == "__has_cpp_attribute") { continue }
+        target.insert(name.clone(), name.clone())
+    }
+    let list: Vec<u32> = [2 * target.len().to_u32()]
+    target.for_each { name, value =>
+        mx_set(w, mut c.x, name, value)
+        let word = mx_intern(w, mut c.x.r, name, 0, name.len())
+        list.push(word)
+        list.push(mx_live(c.x, word))
+    }
+    sh_first(w.means[name], sh_list(w, mut c.x.r, list))
+}
+
 // Interpret one set of driver flags. Returns NONE if they are incomplete.
-priv fn configure(w: Tables, mut c: Cache, args: Vec<str>) -> u32 {
+priv fn configure(w: Tables, mut c: Cache, args: Vec<str>, abi: Abi) -> u32 needs { Pool } {
     let id = sh_take(w, mut c.x.r, IN_CONFIGS, 1).to_u32()
     let dirs: Vec<str> = []
     let after: Vec<str> = []
     let forced: Vec<str> = []
     let cpp = args.contains("c++") || args.contains("c++-header")
     let sysroot = ""
-    let target = Map.with_capacity<str, str>(600)
-    target_defs(mut target, args)
-    target.for_each { name, value => mx_set(w, mut c.x, name, value) }
-    // These operators are visible to #ifdef but must survive macro expansion.
-    for name in ["__has_include_next", "__has_include", "__has_cpp_attribute", "__has_c_attribute",
-        "__has_builtin", "__has_constexpr_builtin", "__has_attribute", "__has_feature", "__has_extension",
-        "__has_declspec_attribute", "__has_warning", "__is_identifier", "__LINE__", "__FILE__", "__COUNTER__"] {
-        if (cpp && name == "__has_c_attribute") || (!cpp && name == "__has_cpp_attribute") { continue }
-        mx_set(w, mut c.x, name, name)
-    }
+    let base = target_id(w, mut c, target_mode(args), abi, cpp).to_u64()
+    let target: [u32] = w.lists.rows[base + 1..base + 1 + w.lists.rows[base].to_u64()]
+    Pool.assign(mut c.x.defs, target)
+    let named: Vec<u32> = []
     let i: u64 = 0
     while i + 1 < args.len() {
         let a = args[i]
@@ -833,30 +1433,45 @@ priv fn configure(w: Tables, mut c: Cache, args: Vec<str>) -> u32 {
         if a.starts_with("-D") {
             let eq = std.text.find(a, "=") ?? a.len()
             let val = if eq < a.len() { a[eq + 1..a.len()].clone() } else { "1" }
-            define(w, mut c.x, "${a[2..eq]} $val")
+            let id = mx_definition(w, mut c.x, "${a[2..eq]} $val")
+            mx_share(w, mut c.x, id)
+            named.push(w.macros.rows[id.to_u64()].word)
         }
         if a.starts_with("-U") { mx_unset(w, mut c.x, a[2..a.len()]) }
     }
     if sysroot.is_empty() { return NONE }
     if cpp { dirs.push("$sysroot/usr/include/c++/v1") }
     dirs.push(std.path.normalize("$sysroot/../lib/clang/18/include"))
-    dirs.push("$sysroot/usr/include/aarch64-linux-android")
+    dirs.push("$sysroot/usr/include/${abi_include(abi)}")
     dirs.push("$sysroot/usr/include")
     for d in move after { dirs.push(d) }
+    let first = LAST
+    let shared = LAST
+    let fresh = false
+    let i = dirs.len()
+    while i > 0 {
+        i -= 1
+        let dir = path_id(w, mut c, dirs[i])
+        first = link_id(w, mut c, dir, first, mut fresh)
+        if !fresh { shared = first }
+    }
+    if shared != LAST { let _shorter = head_id(w, mut c, shared) }
+    let head = head_id(w, mut c, first)
     let list = Vec.new<u32>()
-    for d in dirs { list.push(path_id(w, mut c, d)) }
-    let forced_at = list.len().to_u32()
     for path in forced {
-        list.push(place_at(w, mut c, id, path, 0))
+        list.push(path_id(w, mut c, path))
     }
     let defs_at = list.len().to_u32()
-    for word in 1..sh_used(w, IN_WORDS) {
-        let live = c.x.defs[word]
-        if live != 0 { list.push(word.to_u32()); list.push(live) }
+    let k = 0u64
+    while k < target.len() {
+        list.push(target[k])
+        list.push(mx_live(c.x, target[k]))
+        k += 2
     }
+    for word in named { list.push(word); list.push(mx_live(c.x, word)) }
     let at = sh_list(w, mut c.x.r, list)
     let end = at + list.len().to_u32()
-    sh_set(w.configs.cells, 5 * id.to_u64(), [at, at + forced_at, at + defs_at, end, if cpp { 1 } else { 0 }])
+    sh_set(w.configs.cells, 5 * id.to_u64(), [head, at, at + defs_at, end, if cpp { 1 } else { 0 }])
     id
 }
 
@@ -868,32 +1483,44 @@ priv fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.I
     done?
 }
 
-priv fn run(w: Tables, mut c: Cache, args: Vec<str>, out: i32, err: i32, trace: bool) -> i32 needs { Socket, Pool, std.sys.Fs, std.sys.Stdio } {
-    let t = std.perf.now_ns()
+priv fn run(w: Tables, mut c: Cache, args: Vec<str>, out: i32, err: i32, fast: bool) -> i32 needs { Socket, Pool, std.sys.Fs } {
     if args.is_empty() { return 64 }
     let last = args.len() - 1
     c.fingerprint = args[0] == "--pulse-fp-v1"
     c.out.clear()
+    let binaries: Vec<(str, u32)> = []
     if c.fingerprint {
         if last < 2 || !args.contains("-MD") || !args[last].starts_with("/") { return 64 }
-        if !binary(w, mut c, "/proc/self/exe") || !binary(w, mut c, args[1]) { return 74 }
+        binaries.push(("/proc/self/exe", binary(w, mut c, "/proc/self/exe")))
+        binaries.push((args[1].clone(), binary(w, mut c, args[1])))
     }
     let dep = ""
     let target = ""
     let flags = ""
+    let arch = ABIS.len()
     let i: u64 = 0
     while i < last {
         let a = args[i]
         i += 1
         if a == "-MF" { dep = args[i].clone(); i += 1; continue }
         if a == "-MT" { target = args[i].clone(); i += 1; continue }
+        if a.starts_with("--target=") {
+            if arch != ABIS.len() { return 64 }
+            for j in 0..ABIS.len() {
+                if a == abi_target(ABIS[j]) { arch = j; break }
+            }
+            if arch == ABIS.len() { return 64 }
+        }
         if c.fingerprint && a == "-include-pch" {
             let j = if args[i] == "-Xclang" { i + 1 } else { i }
-            if j >= last || !binary(w, mut c, args[j]) { return 74 }
+            if j >= last { return 74 }
+            binaries.push((args[j].clone(), binary(w, mut c, args[j])))
         }
         flags.push(a)
         flags.push("\u{0}")
     }
+    if arch == ABIS.len() { return 64 }
+    let abi = ABIS[arch]
     if c.fingerprint {
         let digest = [0u32, 0, 0, 0]
         Pool.hash(flags, mut digest)
@@ -910,33 +1537,55 @@ priv fn run(w: Tables, mut c: Cache, args: Vec<str>, out: i32, err: i32, trace: 
     let key = "\u{2}$flags"
     let word = mx_intern(w, mut c.x.r, key, 0, key.len()).to_u64()
     let config = w.means[word].load(.Acquire)
+    let directives_only = fast && c.fingerprint
+    c.full = !directives_only
+    let built = false
     if config == 0 {
         // Its definitions are the same whichever worker makes them first.
-        let made = configure(w, mut c, args)
-        if made == NONE { return 64 }
-        config = sh_first(w.means[word], made)
-    } else {
-        let g = w.configs.rows[config.to_u64()]
-        let k = g.defs.to_u64()
-        while k < g.end.to_u64() {
-            mx_assign(mut c.x, w.lists.rows[k], w.lists.rows[k + 1])
-            k += 2
+        config = await(w, mut c, word.to_u32())
+        if config == 0 {
+            let made = configure(w, mut c, args, abi)
+            if made == NONE { w.claims[word].store(0, .Release); return 64 }
+            config = sh_first(w.means[word], made)
+            built = true
         }
     }
+    if !built {
+        let g = w.configs.rows[config.to_u64()]
+        Pool.assign(mut c.x.defs, w.lists.rows[g.defs.to_u64()..g.end.to_u64()])
+    }
     let g = w.configs.rows[config.to_u64()]
-    mx_assign(mut c.x, MX_CPP, if g.cpp { 1 } else { 0 })
     if args.contains("-MD") && (dep.is_empty() || target.is_empty()) { return 64 }
-    let u = Unit { config, out, err }
-    c.deps.clear()
-    c.deps.push_str(target)
-    c.deps.push_byte(':')
-    for k in g.forced..g.defs { visit(w, mut c, mut u, w.lists.rows[k.to_u64()], 0) }
-    let main = place_at(w, mut c, config, args[last], 0)
-    visit(w, mut c, mut u, main, 0)
-    c.deps.push_byte(10)
+    let u = Unit { abi, head: g.head, out, err, directives_only }
+    c.count = 0
+    c.log.clear()
+    c.recording = false
+    mx_assign(mut c.x, MX_CPP, if g.cpp { 1 } else { 0 })
+    // Target features can differ even when all visible macros agree.
+    mx_assign(mut c.x, MX_ABI, (arch + 1).to_u32())
+    // Forced includes run before the source, with only the command-line macros.
+    u.forced = true
+    for k in g.forced..g.defs {
+        let place = place_id(w, mut c, w.lists.rows[k.to_u64()], if c.full { FULL } else { 0 })
+        visit(w, mut c, mut u, place, 0)
+        if u.retry { break }
+    }
+    u.forced = false
+    if !u.retry {
+        let path = path_id(w, mut c, args[last])
+        let main = place_id(w, mut c, path, if c.full { FULL } else { 0 })
+        visit(w, mut c, mut u, main, 0)
+    }
+    if u.retry { return run(w, mut c, args, out, err, false) }
     let status: i32 = if u.errors == 0 { 0 } else { 1 }
     if c.fingerprint {
         if status != 0 { return status }
+        // Append in argument order, independent of which worker hashed each file.
+        for (path, job) in binaries {
+            let digest = [0u32, 0, 0, 0]
+            if job == 0 || Pool.digest(job, path, mut digest) != 0 { return 74 }
+            record(mut c.out, 'B', path, digest)
+        }
         let digest = [0u32, 0, 0, 0]
         Pool.hash(c.out, mut digest)
         c.out.clear()
@@ -945,42 +1594,37 @@ priv fn run(w: Tables, mut c: Cache, args: Vec<str>, out: i32, err: i32, trace: 
             for j in 0u32..8 { c.out.push_byte(hex.byte(((d >> (4 * j)) & 15).to_u64())) }
         }
     }
-    if !dep.is_empty() { write_file(dep, c.deps) catch { std.sys.IoError { .. } => { return 74 } } }
+    if !dep.is_empty() && Pool.depfile(dep, target, w.text, w.words.rows, c.order[0..c.count]) != 0 { return 74 }
     flush(mut c, mut u)
     if u.broken { return 74 }
-    if trace {
-        let ns = std.perf.now_ns() - t
-        std.sys.Stdio.write_out("$status $ns ${u.loaded} ${u.reused} ${u.hits} ${u.misses} ${u.saved} ${u.sent} ${u.errors}\n") catch { std.sys.IoError { .. } => { return 74 } }
-    }
     status
 }
 
-priv fn serve(listener: i32) -> u8 needs { Socket, Pool, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let mode = std.os.env("PP_MODE") ?? "memo"
-    let shared = std.num.parse_i32(std.os.env("PP_SHARE") ?? "-1") ?? 0
-    if shared >= 0 && shared < 3 { return 64 }
-    if mode == "cold" { shared = -1 }
+priv fn serve(listener: i32, shared: i32, ready: i32) needs { Socket, Pool, std.Unsafe, std.sys.Fs } {
     let (tables, rooms) = sh_open(shared)
-    let cache = new_cache(mode == "memo", move rooms)
+    let cache = new_cache(move rooms)
     let buf = Vec.zeroed_u8(131072)
     let streams = Vec.filled<i32>(2,-1)
-    std.sys.Stdio.write_out("ready\n")?
+    if !Pool.open(shared) || Socket.write(ready, "1") != 0 { return }
+    let _ready = Socket.close(ready)
     loop {
-        let fd = Socket.accept(listener, 0, 0)
+        let fd = Pool.next(listener)
+        if fd < -1 { assist(tables, mut cache, fd); continue }
         if fd < 0 { break }
         let n = Socket.receive(fd, mut buf, mut streams)
         if n <= 0 { let _bad = Socket.close(fd); break }
         let packet = buf.to_str_range(0,n.to_u64()) ?? ""
         let args = std.text.split(packet,"\u{0}")
-        if mode == "cold" || full(tables) {
+        if full(tables) {
             // The other workers may still need the shared tables. Their memory
             // is freed when the last worker has left them.
             let base = cache.x.r.base
             let bytes = cache.x.r.bytes
             let held = cache.x.r.fd
+            Pool.leave()
             let (fresh, own) = sh_open(-1)
             tables = fresh
-            cache = new_cache(mode == "memo", move own)
+            cache = new_cache(move own)
             let _rc = Pool.unmap(base, bytes)
             if held >= 0 { let _shared = Socket.close(held) }
         }
@@ -989,29 +1633,5 @@ priv fn serve(listener: i32) -> u8 needs { Socket, Pool, std.Unsafe, std.sys.Fs,
         let _err = Socket.close(streams[1])
         let _sent = Socket.reply(fd, status)
         let _done = Socket.close(fd)
-    }
-    if (std.os.env("PP_PEERS") ?? "") == "1" {
-        std.sys.Stdio.eprintln("worker ${cache.x.r.worker}: peers supplied ${cache.peers[0]} sources, ${cache.peers[1]} results, ${cache.peers[2]} lookups")
-    }
-    0
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    provide { Socket, Pool, std.Unsafe } {
-        let args = std.os.args()
-        if args.len() == 1 && args[0] == "--worker" {
-            let fd = std.num.parse_i32(std.os.env("PP_LISTEN") ?? "") ?? -1
-            if fd < 3 { return 64 }
-            return serve(fd)?
-        }
-        if !args.contains("-E") || !args.contains("--target=aarch64-none-linux-android24") { return 64 }
-        if !(std.os.env("PP_SOCKET") ?? "").is_empty() {
-            let status = Socket.send(std.text.join(args,"\u{0}"))
-            if status < 0 { return 70 }
-            return status.to_u8()
-        }
-        let (tables, rooms) = sh_open(-1)
-        let cache = new_cache(false, move rooms)
-        run(tables, mut cache, args, 1, 2, false).to_u8()
     }
 }

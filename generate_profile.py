@@ -12,19 +12,24 @@ from pathlib import Path
 
 CLANG = Path(os.environ["PP_NDK_BIN"]) / "clang"
 BASIC = Path("/usr/lib/llvm-18/include/clang/Basic")
-TARGET = os.environ["NDK_FLAGS"].split()
+TARGETS = {
+    "Arm64": ["--target=aarch64-none-linux-android24"],
+    "Arm": ["--target=armv7-none-linux-androideabi24", "-march=armv7-a", "-mthumb"],
+    "X86": ["--target=i686-none-linux-android24"],
+    "X64": ["--target=x86_64-none-linux-android24"],
+}
 MARKER = "// Generated profile tables follow.\n"
 
 
-def ndk(lang, flags, source=""):
+def ndk(abi, lang, flags, source=""):
     return subprocess.check_output(
-        [CLANG, *TARGET, "-x", lang, "-E", *flags, "-"], text=True, input=source
+        [CLANG, *TARGETS[abi], "-x", lang, "-E", *flags, "-"], text=True, input=source
     )
 
 
-def predefines(lang, *flags):
+def predefines(abi, lang, *flags):
     rows = set()
-    for row in ndk(lang, ["-dM", *flags]).splitlines():
+    for row in ndk(abi, lang, ["-dM", *flags]).splitlines():
         assert row.startswith("#define ")
         key, _, value = row[8:].partition(" ")
         assert key.isidentifier(), f"unexpected function macro: {key}"
@@ -32,10 +37,10 @@ def predefines(lang, *flags):
     return rows
 
 
-def def_tables():
+def def_tables(abi):
     # Select the modes without any separately switchable predefines.
     def base(lang, dialect):
-        return predefines(lang, "-std=" + dialect, "-fno-pic", "-fno-exceptions", "-fno-rtti") - {
+        return predefines(abi, lang, "-std=" + dialect, "-fno-pic", "-fno-exceptions", "-fno-rtti") - {
             "__STRICT_ANSI__=1",
             "__NO_INLINE__=1",
         }
@@ -103,7 +108,7 @@ def candidates():
     }
 
 
-def probe(lang, flags):
+def probe(abi, lang, flags):
     probes = []
     code = []
     for op, names in candidates().items():
@@ -113,16 +118,16 @@ def probe(lang, flags):
             arg = f'"{name}"' if op == "__has_warning" else name
             probes.append((op, name))
             code.append(f"{op}({arg})\n")
-    values = ndk(lang, ["-P", *flags], "".join(code)).split()
+    values = ndk(abi, lang, ["-P", *flags], "".join(code)).split()
     assert len(values) == len(probes)
     return {query: int(value.rstrip("L")) for query, value in zip(probes, values)}
 
 
-def query_tables():
+def query_tables(abi):
     modes = ("gnu17", "c17", "gnu++17", "c++17", "gnu++20", "c++20")
     supported = defaultdict(set)
     for mode in modes:
-        table = probe("c++" if "++" in mode else "c", ["-std=" + mode])
+        table = probe(abi, "c++" if "++" in mode else "c", ["-std=" + mode])
         for (op, name), value in table.items():
             if op == "__has_extension" and value == table["__has_feature", name]:
                 continue  # The extension lookup falls through to the feature lookup.
@@ -162,9 +167,39 @@ def grouped_keys(names):
     return lines
 
 
+def partition(profiles, key):
+    # Store each spelling once, guarded by exactly the ABIs that support it.
+    groups = defaultdict(set)
+    for name in set.union(*(p[key] for p in profiles.values())):
+        abis = tuple(abi for abi, p in profiles.items() if name in p[key])
+        groups[abis].add(name)
+    for abis, names in sorted(groups.items()):
+        if len(abis) == len(TARGETS):
+            yield "", "", names
+        else:
+            guard = " || ".join(f"abi is .{abi}" for abi in abis)
+            yield "_" + "_".join(abis).lower(), f"({guard})", names
+
+
 def generate():
-    tables = [block(label, sorted(values)) for label, values in def_tables().items()]
-    lookup = ["priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {"]
+    tables = []
+    lookup = ["priv fn abi_target(abi: Abi) -> str {", "    match abi {"]
+    for abi, flags in TARGETS.items():
+        lookup.append(f'        .{abi} => "{flags[0]}",')
+    lookup.extend(["    }", "}", ""])
+    defs = {abi: def_tables(abi) for abi in TARGETS}
+    for label in next(iter(defs.values())):
+        groups = list(partition(defs, label))
+        if len(groups) > 1:
+            lookup.append(f"priv fn load_{label}(mut defs: Map<str, str>, abi: Abi) {{")
+        for suffix, guard, rows in groups:
+            tables.append(block(label + suffix, sorted(rows)))
+            if len(groups) > 1:
+                call = f"prof_load(mut defs, prof_{label}{suffix})"
+                lookup.append(f"    if {guard} {{ {call} }}" if guard else f"    {call}")
+        if len(groups) > 1:
+            lookup.extend(["}", ""])
+    lookup.append("priv fn prof_lookup(abi: Abi, op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {")
     guards = {
         "both": "",
         "c": "!cpp && ",
@@ -173,29 +208,29 @@ def generate():
         "gnu": "!strict && ",
         "gnu_or_cpp": "(!strict || cpp) && ",
     }
-    queries = query_tables()
-    for op in sorted({group[0] for group in queries}):
+    queries = {abi: query_tables(abi) for abi in TARGETS}
+    keys = sorted(set.union(*(set(q) for q in queries.values())))
+    for op in sorted({group[0] for group in keys}):
         condition = f'op == "{op}"'
         if op == "__has_feature":
             condition += ' || op == "__has_extension"'
         lookup.append(f"    if {condition} {{")
-        for (kind, mode, value), choices in sorted(queries.items()):
+        for kind, mode, value in keys:
             if kind != op:
                 continue
             label = f"{op[2:]}_{mode}_{value}"
-            guard = guards[mode]
-            # Keep scans of the large builtin and diagnostic sets bounded.
-            buckets = defaultdict(set)
-            large = sum(map(len, choices)) > 8000
-            for choice in choices:
-                buckets[(len(choice) + 2) // 4 if large else 0].add(choice)
-            for index, names in sorted(buckets.items()):
-                suffix = f"_len{index}" if large else ""
-                length = f"key.len() / 4 == {index} && " if large else ""
-                tables.append(block(label + suffix, grouped_keys(names)))
-                lookup.append(
-                    f"        if {guard}{length}prof_{label}{suffix}.contains(key) {{ return {value} }}"
-                )
+            for suffix, test, choices in partition(queries, (kind, mode, value)):
+                guard = guards[mode] + (test + " && " if test else "")
+                # Keep scans of the large builtin and diagnostic sets bounded.
+                buckets = defaultdict(set)
+                large = sum(map(len, choices)) > 8000
+                for choice in choices:
+                    buckets[(len(choice) + 2) // 4 if large else 0].add(choice)
+                for index, names in sorted(buckets.items()):
+                    name = label + suffix + (f"_len{index}" if large else "")
+                    length = f"key.len() / 4 == {index} && " if large else ""
+                    tables.append(block(name, grouped_keys(names)))
+                    lookup.append(f"        if {guard}{length}prof_{name}.contains(key) {{ return {value} }}")
         if op != "__has_extension":
             lookup.append("        return " + str(int(op == "__is_identifier")))
         lookup.append("    }")
@@ -205,7 +240,7 @@ def generate():
 
 if __name__ == "__main__":
     assert "12285214" in subprocess.check_output([CLANG, "--version"], text=True)
-    path = Path("profile.blood")
+    path = Path(__file__).parent / "src/profile.blood"
     prefix, marker, _ = path.read_text().partition(MARKER)
     assert marker
     path.write_text(prefix + marker + "\n" + generate())

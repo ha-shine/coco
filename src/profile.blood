@@ -1,6 +1,19 @@
 namespace bpp
 
-// NDK 27.1.12297006, aarch64-none-linux-android24. No input file, includes,
+@derive(Copy, Eq, Show)
+priv enum Abi { Arm64, Arm, X86, X64 }
+priv const ABIS: [Abi; 4] = [.Arm64, .Arm, .X86, .X64]
+
+priv fn abi_include(abi: Abi) -> str {
+    match abi {
+        .Arm64 => "aarch64-linux-android",
+        .Arm => "arm-linux-androideabi",
+        .X86 => "i686-linux-android",
+        .X64 => "x86_64-linux-android",
+    }
+}
+
+// NDK 27.1.12297006, Android API 24. No input file, includes,
 // driver -D/-U options or working-directory state belong in these tables.
 priv fn prof_load(mut defs: Map<str, str>, data: str) {
     for row in data.lines_views() {
@@ -26,85 +39,90 @@ priv fn prof_cpp(args: Vec<str>, dialect: str) -> bool {
     src.ends_with(".C") || src.ends_with(".ii") || src.ends_with(".hpp")
 }
 
-pub fn target_defs(mut defs: Map<str, str>, args: Vec<str>) {
-    let dialect = ""
-    let optimize = "-O0"
-    let pic = "-fPIE"
-    let stack = ""
-    let no_inline = false
-    let exceptions = ""
-    let rtti = true
+// All that the arguments decide about the target macros.
+@derive(Show)
+priv struct Mode {
+    cpp: bool = false, dialect: str = "", optimize: str = "-O0", pic: str = "-fPIE", stack: str = "",
+    no_inline: bool = false, exceptions: str = "", rtti: bool = true, threads: bool = false,
+}
+
+priv fn target_mode(args: Vec<str>) -> Mode {
+    let mode = Mode {}
     for arg in args {
         if arg.starts_with("-std=") || arg.starts_with("--std=") {
             let start = if arg.starts_with("--") { 6u64 } else { 5u64 }
-            dialect = arg[start..arg.len()].clone()
+            mode.dialect = arg[start..arg.len()].clone()
         } else if arg.starts_with("-O") {
-            optimize = arg.clone()
+            mode.optimize = arg.clone()
         } else if arg.starts_with("-fstack-protector") || arg == "-fno-stack-protector" {
-            stack = arg.clone()
+            mode.stack = arg.clone()
         } else if arg == "-fpic" || arg == "-fPIC" || arg == "-fpie" || arg == "-fPIE" {
-            pic = arg.clone()
+            mode.pic = arg.clone()
         } else if arg == "-fno-pic" || arg == "-fno-PIC" || arg == "-fno-pie" || arg == "-fno-PIE" {
-            pic = ""
+            mode.pic = ""
         } else if arg == "-fexceptions" || arg == "-fno-exceptions" {
-            exceptions = arg.clone()
+            mode.exceptions = arg.clone()
         } else if arg == "-frtti" || arg == "-fno-rtti" {
-            rtti = arg == "-frtti"
+            mode.rtti = arg == "-frtti"
         } else if arg == "-finline" || arg == "-fno-inline" {
-            no_inline = arg == "-fno-inline"
+            mode.no_inline = arg == "-fno-inline"
         }
     }
+    mode.cpp = prof_cpp(args, mode.dialect)
+    mode.threads = args.contains("-pthread")
+    mode
+}
 
-    let cpp = prof_cpp(args, dialect)
-    let strict = dialect.starts_with("c") || dialect.starts_with("iso")
+priv fn target_defs(mut defs: Map<str, str>, mode: Mode, abi: Abi) {
+    let strict = mode.dialect.starts_with("c") || mode.dialect.starts_with("iso")
     defs.reserve(480)
-    prof_load(mut defs, prof_common)
+    load_common(mut defs, abi)
     if strict {
         defs.insert("__STRICT_ANSI__", "1")
     } else {
         defs.insert("linux", "1")
         defs.insert("unix", "1")
     }
-    if exceptions == "-fexceptions" || (cpp && exceptions.is_empty()) {
+    if mode.exceptions == "-fexceptions" || (mode.cpp && mode.exceptions.is_empty()) {
         defs.insert("__EXCEPTIONS", "1")
-        if cpp { defs.insert("__cpp_exceptions", "199711L") }
+        if mode.cpp { defs.insert("__cpp_exceptions", "199711L") }
     }
-    if cpp {
-        prof_load(mut defs, prof_cpp_common)
-        if dialect.ends_with("20") || dialect.ends_with("2a") {
+    if mode.cpp {
+        load_cpp_common(mut defs, abi)
+        if mode.dialect.ends_with("20") || mode.dialect.ends_with("2a") {
             prof_load(mut defs, prof_cpp20)
         } else {
             prof_load(mut defs, prof_cpp17)
         }
-        if !strict {
+        if !strict && (abi is .Arm64 || abi is .X64) {
             defs.insert("__GLIBCXX_BITSIZE_INT_N_0", "128")
             defs.insert("__GLIBCXX_TYPE_INT_N_0", "__int128")
         }
-        if rtti {
+        if mode.rtti {
             defs.insert("__GXX_RTTI", "1")
             defs.insert("__cpp_rtti", "199711L")
         }
     } else {
         prof_load(mut defs, prof_c)
-        if dialect.ends_with("11") { defs.insert("__STDC_VERSION__", "201112L") }
+        if mode.dialect.ends_with("11") { defs.insert("__STDC_VERSION__", "201112L") }
     }
 
-    if !pic.is_empty() {
-        let level = if pic == "-fpic" || pic == "-fpie" { "1" } else { "2" }
+    if !mode.pic.is_empty() {
+        let level = if mode.pic == "-fpic" || mode.pic == "-fpie" { "1" } else { "2" }
         defs.insert("__PIC__", level.clone())
         defs.insert("__pic__", level.clone())
-        if pic == "-fpie" || pic == "-fPIE" {
+        if mode.pic == "-fpie" || mode.pic == "-fPIE" {
             defs.insert("__PIE__", level.clone())
             defs.insert("__pie__", level.clone())
         }
     }
-    if optimize != "-O0" { defs.insert("__OPTIMIZE__", "1") }
-    if optimize == "-Os" || optimize == "-Oz" { defs.insert("__OPTIMIZE_SIZE__", "1") }
-    if optimize == "-O0" || no_inline { defs.insert("__NO_INLINE__", "1") }
-    if stack == "-fstack-protector-strong" { defs.insert("__SSP_STRONG__", "2") }
-    if stack == "-fstack-protector-all" { defs.insert("__SSP_ALL__", "3") }
-    if stack == "-fstack-protector" { defs.insert("__SSP__", "1") }
-    if args.contains("-pthread") { defs.insert("_REENTRANT", "1") }
+    if mode.optimize != "-O0" { defs.insert("__OPTIMIZE__", "1") }
+    if mode.optimize == "-Os" || mode.optimize == "-Oz" { defs.insert("__OPTIMIZE_SIZE__", "1") }
+    if mode.optimize == "-O0" || mode.no_inline { defs.insert("__NO_INLINE__", "1") }
+    if mode.stack == "-fstack-protector-strong" { defs.insert("__SSP_STRONG__", "2") }
+    if mode.stack == "-fstack-protector-all" { defs.insert("__SSP_ALL__", "3") }
+    if mode.stack == "-fstack-protector" { defs.insert("__SSP__", "1") }
+    if mode.threads { defs.insert("_REENTRANT", "1") }
 }
 
 priv fn prof_unwrap(name: str) -> str {
@@ -127,21 +145,18 @@ priv fn prof_attribute(name: str) -> str {
     "${vendor}::$attr"
 }
 
-// The query interface distinguishes languages, not dialects. Use C++20 for
-// keyword and feature probes, and the Android driver's default GNU17 for C.
-pub fn feature_value(op: str, feature: str, cpp: bool) -> i64 {
-    prof_feature_mode(op, feature, cpp, cpp, false)
-}
-
-// Callers in bpp with a known dialect can also distinguish e.g. modules in
-// C++17 versus C++20, without relying on mutable process-wide profile state.
-priv fn prof_feature_mode(op: str, feature: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {
+priv fn prof_feature_mode(abi: Abi, op: str, feature: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {
     let name = feature.trim()
     if name.is_empty() || name.contains("|") { return 0 }
     if op.starts_with("__is_target_") {
         let target = std.text.ascii_lower_str(name)
         let yes = match op {
-            "__is_target_arch" => target == "aarch64" || target == "arm64",
+            "__is_target_arch" => match abi {
+                .Arm64 => target == "aarch64" || target == "arm64",
+                .Arm => target == "arm" || target == "armv7" || target == "thumb" || target == "thumbv7",
+                .X86 => target == "i386" || target == "i486" || target == "i586" || target == "i686",
+                .X64 => target == "x86_64" || target == "amd64",
+            },
             "__is_target_os" => target.starts_with("linux"),
             "__is_target_vendor" => target == "none",
             "__is_target_environment" => target.starts_with("android"),
@@ -165,18 +180,59 @@ priv fn prof_feature_mode(op: str, feature: str, cpp: bool, cpp20: bool, strict:
         "__has_warning" => name.trim_matches("\""),
         _ => name.clone(),
     }
-    prof_lookup(op, "|$key|", cpp, cpp20, strict)
+    prof_lookup(abi, op, "|$key|", cpp, cpp20, strict)
 }
 
 // Generated profile tables follow.
 
-priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {
+priv fn abi_target(abi: Abi) -> str {
+    match abi {
+        .Arm64 => "--target=aarch64-none-linux-android24",
+        .Arm => "--target=armv7-none-linux-androideabi24",
+        .X86 => "--target=i686-none-linux-android24",
+        .X64 => "--target=x86_64-none-linux-android24",
+    }
+}
+
+priv fn load_common(mut defs: Map<str, str>, abi: Abi) {
+    if (abi is .Arm) { prof_load(mut defs, prof_common_arm) }
+    if (abi is .Arm || abi is .X86) { prof_load(mut defs, prof_common_arm_x86) }
+    if (abi is .Arm || abi is .X86 || abi is .X64) { prof_load(mut defs, prof_common_arm_x86_x64) }
+    if (abi is .Arm64) { prof_load(mut defs, prof_common_arm64) }
+    if (abi is .Arm64 || abi is .Arm) { prof_load(mut defs, prof_common_arm64_arm) }
+    prof_load(mut defs, prof_common)
+    if (abi is .Arm64 || abi is .X64) { prof_load(mut defs, prof_common_arm64_x64) }
+    if (abi is .Arm64 || abi is .X86 || abi is .X64) { prof_load(mut defs, prof_common_arm64_x86_x64) }
+    if (abi is .X64) { prof_load(mut defs, prof_common_x64) }
+    if (abi is .X86) { prof_load(mut defs, prof_common_x86) }
+    if (abi is .X86 || abi is .X64) { prof_load(mut defs, prof_common_x86_x64) }
+}
+
+priv fn load_cpp_common(mut defs: Map<str, str>, abi: Abi) {
+    if (abi is .Arm || abi is .X86) { prof_load(mut defs, prof_cpp_common_arm_x86) }
+    prof_load(mut defs, prof_cpp_common)
+    if (abi is .Arm64 || abi is .X64) { prof_load(mut defs, prof_cpp_common_arm64_x64) }
+}
+
+priv fn prof_lookup(abi: Abi, op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> i64 {
     if op == "__has_attribute" {
+        if (abi is .Arm) && prof_has_attribute_both_1_arm.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && prof_has_attribute_both_1_arm64_arm.contains(key) { return 1 }
         if prof_has_attribute_both_1.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .X86 || abi is .X64) && prof_has_attribute_both_1_arm64_x86_x64.contains(key) { return 1 }
+        if (abi is .X86 || abi is .X64) && prof_has_attribute_both_1_x86_x64.contains(key) { return 1 }
         if prof_has_attribute_both_20230206.contains(key) { return 20230206 }
         return 0
     }
     if op == "__has_builtin" {
+        if (abi is .Arm) && prof_has_builtin_both_1_arm.contains(key) { return 1 }
+        if (abi is .Arm64) && prof_has_builtin_both_1_arm64.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && key.len() / 4 == 3 && prof_has_builtin_both_1_arm64_arm_len3.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && key.len() / 4 == 4 && prof_has_builtin_both_1_arm64_arm_len4.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && key.len() / 4 == 5 && prof_has_builtin_both_1_arm64_arm_len5.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && key.len() / 4 == 6 && prof_has_builtin_both_1_arm64_arm_len6.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && key.len() / 4 == 7 && prof_has_builtin_both_1_arm64_arm_len7.contains(key) { return 1 }
+        if (abi is .Arm64 || abi is .Arm) && key.len() / 4 == 8 && prof_has_builtin_both_1_arm64_arm_len8.contains(key) { return 1 }
         if key.len() / 4 == 1 && prof_has_builtin_both_1_len1.contains(key) { return 1 }
         if key.len() / 4 == 2 && prof_has_builtin_both_1_len2.contains(key) { return 1 }
         if key.len() / 4 == 3 && prof_has_builtin_both_1_len3.contains(key) { return 1 }
@@ -187,6 +243,8 @@ priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> 
         if key.len() / 4 == 8 && prof_has_builtin_both_1_len8.contains(key) { return 1 }
         if key.len() / 4 == 9 && prof_has_builtin_both_1_len9.contains(key) { return 1 }
         if key.len() / 4 == 10 && prof_has_builtin_both_1_len10.contains(key) { return 1 }
+        if (abi is .X64) && prof_has_builtin_both_1_x64.contains(key) { return 1 }
+        if (abi is .X86 || abi is .X64) && prof_has_builtin_both_1_x86_x64.contains(key) { return 1 }
         if prof_has_builtin_both_201802.contains(key) { return 201802 }
         if !cpp && prof_has_builtin_c_1.contains(key) { return 1 }
         if cpp && prof_has_builtin_cpp_1.contains(key) { return 1 }
@@ -195,7 +253,11 @@ priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> 
         return 0
     }
     if op == "__has_c_attribute" {
+        if !cpp && (abi is .Arm) && prof_has_c_attribute_c_1_arm.contains(key) { return 1 }
+        if !cpp && (abi is .Arm64 || abi is .Arm) && prof_has_c_attribute_c_1_arm64_arm.contains(key) { return 1 }
         if !cpp && prof_has_c_attribute_c_1.contains(key) { return 1 }
+        if !cpp && (abi is .Arm64 || abi is .X86 || abi is .X64) && prof_has_c_attribute_c_1_arm64_x86_x64.contains(key) { return 1 }
+        if !cpp && (abi is .X86 || abi is .X64) && prof_has_c_attribute_c_1_x86_x64.contains(key) { return 1 }
         if !cpp && prof_has_c_attribute_c_201904.contains(key) { return 201904 }
         if !cpp && prof_has_c_attribute_c_201910.contains(key) { return 201910 }
         if !cpp && prof_has_c_attribute_c_202003.contains(key) { return 202003 }
@@ -211,7 +273,11 @@ priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> 
         return 0
     }
     if op == "__has_cpp_attribute" {
+        if cpp && (abi is .Arm) && prof_has_cpp_attribute_cpp_1_arm.contains(key) { return 1 }
+        if cpp && (abi is .Arm64 || abi is .Arm) && prof_has_cpp_attribute_cpp_1_arm64_arm.contains(key) { return 1 }
         if cpp && prof_has_cpp_attribute_cpp_1.contains(key) { return 1 }
+        if cpp && (abi is .Arm64 || abi is .X86 || abi is .X64) && prof_has_cpp_attribute_cpp_1_arm64_x86_x64.contains(key) { return 1 }
+        if cpp && (abi is .X86 || abi is .X64) && prof_has_cpp_attribute_cpp_1_x86_x64.contains(key) { return 1 }
         if cpp && prof_has_cpp_attribute_cpp_200809.contains(key) { return 200809 }
         if cpp && prof_has_cpp_attribute_cpp_201309.contains(key) { return 201309 }
         if cpp && prof_has_cpp_attribute_cpp_201603.contains(key) { return 201603 }
@@ -226,6 +292,7 @@ priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> 
         if cpp && prof_has_extension_cpp_1.contains(key) { return 1 }
     }
     if op == "__has_feature" || op == "__has_extension" {
+        if (abi is .Arm64 || abi is .Arm || abi is .X64) && prof_has_feature_both_1_arm64_arm_x64.contains(key) { return 1 }
         if prof_has_feature_both_1.contains(key) { return 1 }
         if !cpp && prof_has_feature_c_1.contains(key) { return 1 }
         if cpp && prof_has_feature_cpp_1.contains(key) { return 1 }
@@ -260,49 +327,186 @@ priv fn prof_lookup(op: str, key: str, cpp: bool, cpp20: bool, strict: bool) -> 
     0
 }
 
-priv const prof_common: str = """
-_LP64=1
+priv const prof_common_arm: str = """
+__APCS_32__=1
+__ARMEL__=1
+__ARM_32BIT_STATE=1
+__ARM_ARCH=7
+__ARM_ARCH_7A__=1
+__ARM_ARCH_ISA_ARM=1
+__ARM_ARCH_ISA_THUMB=2
+__ARM_EABI__=1
+__ARM_FEATURE_DSP=1
+__ARM_FEATURE_LDREX=0xf
+__ARM_FEATURE_QBIT=1
+__ARM_FEATURE_SAT=1
+__ARM_FEATURE_SIMD32=1
+__ARM_FP=0xc
+__ARM_NEON_FP=0x4
+__ARM_NEON__=1
+__ARM_PCS=1
+__ARM_VFPV2__=1
+__ARM_VFPV3__=1
+__BIGGEST_ALIGNMENT__=8
+__THUMBEL__=1
+__THUMB_INTERWORK__=1
+__VFP_FP__=1
+__arm=1
+__arm__=1
+__thumb2__=1
+__thumb__=1
+"""
+
+priv const prof_common_arm_x86: str = """
+_ILP32=1
+__ILP32__=1
+__INT64_C_SUFFIX__=LL
+__INT64_FMTd__="lld"
+__INT64_FMTi__="lli"
+__INT64_MAX__=9223372036854775807LL
+__INT64_TYPE__=long long int
+__INTMAX_C_SUFFIX__=LL
+__INTMAX_FMTd__="lld"
+__INTMAX_FMTi__="lli"
+__INTMAX_MAX__=9223372036854775807LL
+__INTMAX_TYPE__=long long int
+__INTPTR_FMTd__="d"
+__INTPTR_FMTi__="i"
+__INTPTR_MAX__=2147483647
+__INTPTR_TYPE__=int
+__INTPTR_WIDTH__=32
+__INT_FAST64_FMTd__="lld"
+__INT_FAST64_FMTi__="lli"
+__INT_FAST64_MAX__=9223372036854775807LL
+__INT_FAST64_TYPE__=long long int
+__INT_LEAST64_FMTd__="lld"
+__INT_LEAST64_FMTi__="lli"
+__INT_LEAST64_MAX__=9223372036854775807LL
+__INT_LEAST64_TYPE__=long long int
+__LDBL_DECIMAL_DIG__=17
+__LDBL_DENORM_MIN__=4.9406564584124654e-324L
+__LDBL_DIG__=15
+__LDBL_EPSILON__=2.2204460492503131e-16L
+__LDBL_MANT_DIG__=53
+__LDBL_MAX_10_EXP__=308
+__LDBL_MAX_EXP__=1024
+__LDBL_MAX__=1.7976931348623157e+308L
+__LDBL_MIN_10_EXP__=(-307)
+__LDBL_MIN_EXP__=(-1021)
+__LDBL_MIN__=2.2250738585072014e-308L
+__LONG_MAX__=2147483647L
+__LONG_WIDTH__=32
+__POINTER_WIDTH__=32
+__PTRDIFF_FMTd__="d"
+__PTRDIFF_FMTi__="i"
+__PTRDIFF_MAX__=2147483647
+__PTRDIFF_TYPE__=int
+__PTRDIFF_WIDTH__=32
+__SIZEOF_LONG_DOUBLE__=8
+__SIZEOF_LONG__=4
+__SIZEOF_POINTER__=4
+__SIZEOF_PTRDIFF_T__=4
+__SIZEOF_SIZE_T__=4
+__SIZE_FMTX__="X"
+__SIZE_FMTo__="o"
+__SIZE_FMTu__="u"
+__SIZE_FMTx__="x"
+__SIZE_MAX__=4294967295U
+__SIZE_TYPE__=unsigned int
+__SIZE_WIDTH__=32
+__UINT64_C_SUFFIX__=ULL
+__UINT64_FMTX__="llX"
+__UINT64_FMTo__="llo"
+__UINT64_FMTu__="llu"
+__UINT64_FMTx__="llx"
+__UINT64_MAX__=18446744073709551615ULL
+__UINT64_TYPE__=long long unsigned int
+__UINTMAX_C_SUFFIX__=ULL
+__UINTMAX_FMTX__="llX"
+__UINTMAX_FMTo__="llo"
+__UINTMAX_FMTu__="llu"
+__UINTMAX_FMTx__="llx"
+__UINTMAX_MAX__=18446744073709551615ULL
+__UINTMAX_TYPE__=long long unsigned int
+__UINTPTR_FMTX__="X"
+__UINTPTR_FMTo__="o"
+__UINTPTR_FMTu__="u"
+__UINTPTR_FMTx__="x"
+__UINTPTR_MAX__=4294967295U
+__UINTPTR_TYPE__=unsigned int
+__UINTPTR_WIDTH__=32
+__UINT_FAST64_FMTX__="llX"
+__UINT_FAST64_FMTo__="llo"
+__UINT_FAST64_FMTu__="llu"
+__UINT_FAST64_FMTx__="llx"
+__UINT_FAST64_MAX__=18446744073709551615ULL
+__UINT_FAST64_TYPE__=long long unsigned int
+__UINT_LEAST64_FMTX__="llX"
+__UINT_LEAST64_FMTo__="llo"
+__UINT_LEAST64_FMTu__="llu"
+__UINT_LEAST64_FMTx__="llx"
+__UINT_LEAST64_MAX__=18446744073709551615ULL
+__UINT_LEAST64_TYPE__=long long unsigned int
+"""
+
+priv const prof_common_arm_x86_x64: str = """
+__REGISTER_PREFIX__=
+"""
+
+priv const prof_common_arm64: str = """
 __AARCH64EL__=1
 __AARCH64_CMODEL_SMALL__=1
-__ANDROID_API__=__ANDROID_MIN_SDK_VERSION__
-__ANDROID_MIN_SDK_VERSION__=24
-__ANDROID__=1
 __ARM_64BIT_STATE=1
-__ARM_ACLE=200
 __ARM_ALIGN_MAX_STACK_PWR=4
 __ARM_ARCH=8
 __ARM_ARCH_ISA_A64=1
-__ARM_ARCH_PROFILE='A'
-__ARM_FEATURE_CLZ=1
 __ARM_FEATURE_DIRECTED_ROUNDING=1
 __ARM_FEATURE_DIV=1
 __ARM_FEATURE_FMA=1
 __ARM_FEATURE_IDIV=1
 __ARM_FEATURE_LDREX=0xF
 __ARM_FEATURE_NUMERIC_MAXMIN=1
+__ARM_FP=0xE
+__ARM_NEON_FP=0xE
+__ARM_PCS_AAPCS64=1
+__FP_FAST_FMA=1
+__FP_FAST_FMAF=1
+__HAVE_FUNCTION_MULTI_VERSIONING=1
+__aarch64__=1
+"""
+
+priv const prof_common_arm64_arm: str = """
+__ARM_ACLE=200
+__ARM_ARCH_PROFILE='A'
+__ARM_FEATURE_CLZ=1
 __ARM_FEATURE_UNALIGNED=1
 __ARM_FP16_ARGS=1
 __ARM_FP16_FORMAT_IEEE=1
-__ARM_FP=0xE
 __ARM_NEON=1
-__ARM_NEON_FP=0xE
-__ARM_PCS_AAPCS64=1
 __ARM_SIZEOF_MINIMAL_ENUM=4
 __ARM_SIZEOF_WCHAR_T=4
+__BITINT_MAXWIDTH__=128
+__CHAR_UNSIGNED__=1
+__WCHAR_MAX__=4294967295U
+__WCHAR_TYPE__=unsigned int
+__WCHAR_UNSIGNED__=1
+"""
+
+priv const prof_common: str = """
+__ANDROID_API__=__ANDROID_MIN_SDK_VERSION__
+__ANDROID_MIN_SDK_VERSION__=24
+__ANDROID__=1
 __ATOMIC_ACQUIRE=2
 __ATOMIC_ACQ_REL=4
 __ATOMIC_CONSUME=1
 __ATOMIC_RELAXED=0
 __ATOMIC_RELEASE=3
 __ATOMIC_SEQ_CST=5
-__BIGGEST_ALIGNMENT__=16
-__BITINT_MAXWIDTH__=128
 __BOOL_WIDTH__=8
 __BYTE_ORDER__=__ORDER_LITTLE_ENDIAN__
 __CHAR16_TYPE__=unsigned short
 __CHAR32_TYPE__=unsigned int
 __CHAR_BIT__=8
-__CHAR_UNSIGNED__=1
 __CLANG_ATOMIC_BOOL_LOCK_FREE=2
 __CLANG_ATOMIC_CHAR16_T_LOCK_FREE=2
 __CLANG_ATOMIC_CHAR32_T_LOCK_FREE=2
@@ -370,9 +574,6 @@ __FPCLASS_POSSUBNORMAL=0x0080
 __FPCLASS_POSZERO=0x0040
 __FPCLASS_QNAN=0x0002
 __FPCLASS_SNAN=0x0001
-__FP_FAST_FMA=1
-__FP_FAST_FMAF=1
-__GCC_ASM_FLAG_OUTPUTS__=1
 __GCC_ATOMIC_BOOL_LOCK_FREE=2
 __GCC_ATOMIC_CHAR16_T_LOCK_FREE=2
 __GCC_ATOMIC_CHAR32_T_LOCK_FREE=2
@@ -384,8 +585,6 @@ __GCC_ATOMIC_POINTER_LOCK_FREE=2
 __GCC_ATOMIC_SHORT_LOCK_FREE=2
 __GCC_ATOMIC_TEST_AND_SET_TRUEVAL=1
 __GCC_ATOMIC_WCHAR_T_LOCK_FREE=2
-__GCC_HAVE_DWARF2_CFI_ASM=1
-__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16=1
 __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1=1
 __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2=1
 __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4=1
@@ -394,7 +593,6 @@ __GNUC_MINOR__=2
 __GNUC_PATCHLEVEL__=1
 __GNUC__=4
 __GXX_ABI_VERSION=1002
-__HAVE_FUNCTION_MULTI_VERSIONING=1
 __INT16_C_SUFFIX__=
 __INT16_FMTd__="hd"
 __INT16_FMTi__="hi"
@@ -405,27 +603,12 @@ __INT32_FMTd__="d"
 __INT32_FMTi__="i"
 __INT32_MAX__=2147483647
 __INT32_TYPE__=int
-__INT64_C_SUFFIX__=L
-__INT64_FMTd__="ld"
-__INT64_FMTi__="li"
-__INT64_MAX__=9223372036854775807L
-__INT64_TYPE__=long int
 __INT8_C_SUFFIX__=
 __INT8_FMTd__="hhd"
 __INT8_FMTi__="hhi"
 __INT8_MAX__=127
 __INT8_TYPE__=signed char
-__INTMAX_C_SUFFIX__=L
-__INTMAX_FMTd__="ld"
-__INTMAX_FMTi__="li"
-__INTMAX_MAX__=9223372036854775807L
-__INTMAX_TYPE__=long int
 __INTMAX_WIDTH__=64
-__INTPTR_FMTd__="ld"
-__INTPTR_FMTi__="li"
-__INTPTR_MAX__=9223372036854775807L
-__INTPTR_TYPE__=long int
-__INTPTR_WIDTH__=64
 __INT_FAST16_FMTd__="hd"
 __INT_FAST16_FMTi__="hi"
 __INT_FAST16_MAX__=32767
@@ -436,10 +619,6 @@ __INT_FAST32_FMTi__="i"
 __INT_FAST32_MAX__=2147483647
 __INT_FAST32_TYPE__=int
 __INT_FAST32_WIDTH__=32
-__INT_FAST64_FMTd__="ld"
-__INT_FAST64_FMTi__="li"
-__INT_FAST64_MAX__=9223372036854775807L
-__INT_FAST64_TYPE__=long int
 __INT_FAST64_WIDTH__=64
 __INT_FAST8_FMTd__="hhd"
 __INT_FAST8_FMTi__="hhi"
@@ -456,10 +635,6 @@ __INT_LEAST32_FMTi__="i"
 __INT_LEAST32_MAX__=2147483647
 __INT_LEAST32_TYPE__=int
 __INT_LEAST32_WIDTH__=32
-__INT_LEAST64_FMTd__="ld"
-__INT_LEAST64_FMTi__="li"
-__INT_LEAST64_MAX__=9223372036854775807L
-__INT_LEAST64_TYPE__=long int
 __INT_LEAST64_WIDTH__=64
 __INT_LEAST8_FMTd__="hhd"
 __INT_LEAST8_FMTi__="hhi"
@@ -468,26 +643,12 @@ __INT_LEAST8_TYPE__=signed char
 __INT_LEAST8_WIDTH__=8
 __INT_MAX__=2147483647
 __INT_WIDTH__=32
-__LDBL_DECIMAL_DIG__=36
-__LDBL_DENORM_MIN__=6.47517511943802511092443895822764655e-4966L
-__LDBL_DIG__=33
-__LDBL_EPSILON__=1.92592994438723585305597794258492732e-34L
 __LDBL_HAS_DENORM__=1
 __LDBL_HAS_INFINITY__=1
 __LDBL_HAS_QUIET_NAN__=1
-__LDBL_MANT_DIG__=113
-__LDBL_MAX_10_EXP__=4932
-__LDBL_MAX_EXP__=16384
-__LDBL_MAX__=1.18973149535723176508575932662800702e+4932L
-__LDBL_MIN_10_EXP__=(-4931)
-__LDBL_MIN_EXP__=(-16381)
-__LDBL_MIN__=3.36210314311209350626267781732175260e-4932L
 __LITTLE_ENDIAN__=1
 __LLONG_WIDTH__=64
 __LONG_LONG_MAX__=9223372036854775807LL
-__LONG_MAX__=9223372036854775807L
-__LONG_WIDTH__=64
-__LP64__=1
 __MEMORY_SCOPE_DEVICE=1
 __MEMORY_SCOPE_SINGLE=4
 __MEMORY_SCOPE_SYSTEM=0
@@ -503,13 +664,7 @@ __OPENCL_MEMORY_SCOPE_WORK_ITEM=0
 __ORDER_BIG_ENDIAN__=4321
 __ORDER_LITTLE_ENDIAN__=1234
 __ORDER_PDP_ENDIAN__=3412
-__POINTER_WIDTH__=64
 __PRAGMA_REDEFINE_EXTNAME=1
-__PTRDIFF_FMTd__="ld"
-__PTRDIFF_FMTi__="li"
-__PTRDIFF_MAX__=9223372036854775807L
-__PTRDIFF_TYPE__=long int
-__PTRDIFF_WIDTH__=64
 __SCHAR_MAX__=127
 __SHRT_MAX__=32767
 __SHRT_WIDTH__=16
@@ -517,24 +672,11 @@ __SIG_ATOMIC_MAX__=2147483647
 __SIG_ATOMIC_WIDTH__=32
 __SIZEOF_DOUBLE__=8
 __SIZEOF_FLOAT__=4
-__SIZEOF_INT128__=16
 __SIZEOF_INT__=4
-__SIZEOF_LONG_DOUBLE__=16
 __SIZEOF_LONG_LONG__=8
-__SIZEOF_LONG__=8
-__SIZEOF_POINTER__=8
-__SIZEOF_PTRDIFF_T__=8
 __SIZEOF_SHORT__=2
-__SIZEOF_SIZE_T__=8
 __SIZEOF_WCHAR_T__=4
 __SIZEOF_WINT_T__=4
-__SIZE_FMTX__="lX"
-__SIZE_FMTo__="lo"
-__SIZE_FMTu__="lu"
-__SIZE_FMTx__="lx"
-__SIZE_MAX__=18446744073709551615UL
-__SIZE_TYPE__=long unsigned int
-__SIZE_WIDTH__=64
 __STDC_HOSTED__=1
 __STDC_UTF_16__=1
 __STDC_UTF_32__=1
@@ -553,13 +695,6 @@ __UINT32_FMTu__="u"
 __UINT32_FMTx__="x"
 __UINT32_MAX__=4294967295U
 __UINT32_TYPE__=unsigned int
-__UINT64_C_SUFFIX__=UL
-__UINT64_FMTX__="lX"
-__UINT64_FMTo__="lo"
-__UINT64_FMTu__="lu"
-__UINT64_FMTx__="lx"
-__UINT64_MAX__=18446744073709551615UL
-__UINT64_TYPE__=long unsigned int
 __UINT8_C_SUFFIX__=
 __UINT8_FMTX__="hhX"
 __UINT8_FMTo__="hho"
@@ -567,21 +702,7 @@ __UINT8_FMTu__="hhu"
 __UINT8_FMTx__="hhx"
 __UINT8_MAX__=255
 __UINT8_TYPE__=unsigned char
-__UINTMAX_C_SUFFIX__=UL
-__UINTMAX_FMTX__="lX"
-__UINTMAX_FMTo__="lo"
-__UINTMAX_FMTu__="lu"
-__UINTMAX_FMTx__="lx"
-__UINTMAX_MAX__=18446744073709551615UL
-__UINTMAX_TYPE__=long unsigned int
 __UINTMAX_WIDTH__=64
-__UINTPTR_FMTX__="lX"
-__UINTPTR_FMTo__="lo"
-__UINTPTR_FMTu__="lu"
-__UINTPTR_FMTx__="lx"
-__UINTPTR_MAX__=18446744073709551615UL
-__UINTPTR_TYPE__=long unsigned int
-__UINTPTR_WIDTH__=64
 __UINT_FAST16_FMTX__="hX"
 __UINT_FAST16_FMTo__="ho"
 __UINT_FAST16_FMTu__="hu"
@@ -594,12 +715,6 @@ __UINT_FAST32_FMTu__="u"
 __UINT_FAST32_FMTx__="x"
 __UINT_FAST32_MAX__=4294967295U
 __UINT_FAST32_TYPE__=unsigned int
-__UINT_FAST64_FMTX__="lX"
-__UINT_FAST64_FMTo__="lo"
-__UINT_FAST64_FMTu__="lu"
-__UINT_FAST64_FMTx__="lx"
-__UINT_FAST64_MAX__=18446744073709551615UL
-__UINT_FAST64_TYPE__=long unsigned int
 __UINT_FAST8_FMTX__="hhX"
 __UINT_FAST8_FMTo__="hho"
 __UINT_FAST8_FMTu__="hhu"
@@ -618,12 +733,6 @@ __UINT_LEAST32_FMTu__="u"
 __UINT_LEAST32_FMTx__="x"
 __UINT_LEAST32_MAX__=4294967295U
 __UINT_LEAST32_TYPE__=unsigned int
-__UINT_LEAST64_FMTX__="lX"
-__UINT_LEAST64_FMTo__="lo"
-__UINT_LEAST64_FMTu__="lu"
-__UINT_LEAST64_FMTx__="lx"
-__UINT_LEAST64_MAX__=18446744073709551615UL
-__UINT_LEAST64_TYPE__=long unsigned int
 __UINT_LEAST8_FMTX__="hhX"
 __UINT_LEAST8_FMTo__="hho"
 __UINT_LEAST8_FMTu__="hhu"
@@ -632,15 +741,11 @@ __UINT_LEAST8_MAX__=255
 __UINT_LEAST8_TYPE__=unsigned char
 __USER_LABEL_PREFIX__=
 __VERSION__="Android (12285214, +pgo, +bolt, +lto, +mlgo, based on r522817b) Clang 18.0.2 (https://android.googlesource.com/toolchain/llvm-project d8003a456d14a3deb8054cdaa529ffbf02d9b262)"
-__WCHAR_MAX__=4294967295U
-__WCHAR_TYPE__=unsigned int
-__WCHAR_UNSIGNED__=1
 __WCHAR_WIDTH__=32
 __WINT_MAX__=4294967295U
 __WINT_TYPE__=unsigned int
 __WINT_UNSIGNED__=1
 __WINT_WIDTH__=32
-__aarch64__=1
 __clang__=1
 __clang_literal_encoding__="UTF-8"
 __clang_major__=18
@@ -655,9 +760,162 @@ __unix=1
 __unix__=1
 """
 
+priv const prof_common_arm64_x64: str = """
+_LP64=1
+__BIGGEST_ALIGNMENT__=16
+__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16=1
+__INT64_C_SUFFIX__=L
+__INT64_FMTd__="ld"
+__INT64_FMTi__="li"
+__INT64_MAX__=9223372036854775807L
+__INT64_TYPE__=long int
+__INTMAX_C_SUFFIX__=L
+__INTMAX_FMTd__="ld"
+__INTMAX_FMTi__="li"
+__INTMAX_MAX__=9223372036854775807L
+__INTMAX_TYPE__=long int
+__INTPTR_FMTd__="ld"
+__INTPTR_FMTi__="li"
+__INTPTR_MAX__=9223372036854775807L
+__INTPTR_TYPE__=long int
+__INTPTR_WIDTH__=64
+__INT_FAST64_FMTd__="ld"
+__INT_FAST64_FMTi__="li"
+__INT_FAST64_MAX__=9223372036854775807L
+__INT_FAST64_TYPE__=long int
+__INT_LEAST64_FMTd__="ld"
+__INT_LEAST64_FMTi__="li"
+__INT_LEAST64_MAX__=9223372036854775807L
+__INT_LEAST64_TYPE__=long int
+__LDBL_DECIMAL_DIG__=36
+__LDBL_DENORM_MIN__=6.47517511943802511092443895822764655e-4966L
+__LDBL_DIG__=33
+__LDBL_EPSILON__=1.92592994438723585305597794258492732e-34L
+__LDBL_MANT_DIG__=113
+__LDBL_MAX_10_EXP__=4932
+__LDBL_MAX_EXP__=16384
+__LDBL_MAX__=1.18973149535723176508575932662800702e+4932L
+__LDBL_MIN_10_EXP__=(-4931)
+__LDBL_MIN_EXP__=(-16381)
+__LDBL_MIN__=3.36210314311209350626267781732175260e-4932L
+__LONG_MAX__=9223372036854775807L
+__LONG_WIDTH__=64
+__LP64__=1
+__POINTER_WIDTH__=64
+__PTRDIFF_FMTd__="ld"
+__PTRDIFF_FMTi__="li"
+__PTRDIFF_MAX__=9223372036854775807L
+__PTRDIFF_TYPE__=long int
+__PTRDIFF_WIDTH__=64
+__SIZEOF_INT128__=16
+__SIZEOF_LONG_DOUBLE__=16
+__SIZEOF_LONG__=8
+__SIZEOF_POINTER__=8
+__SIZEOF_PTRDIFF_T__=8
+__SIZEOF_SIZE_T__=8
+__SIZE_FMTX__="lX"
+__SIZE_FMTo__="lo"
+__SIZE_FMTu__="lu"
+__SIZE_FMTx__="lx"
+__SIZE_MAX__=18446744073709551615UL
+__SIZE_TYPE__=long unsigned int
+__SIZE_WIDTH__=64
+__UINT64_C_SUFFIX__=UL
+__UINT64_FMTX__="lX"
+__UINT64_FMTo__="lo"
+__UINT64_FMTu__="lu"
+__UINT64_FMTx__="lx"
+__UINT64_MAX__=18446744073709551615UL
+__UINT64_TYPE__=long unsigned int
+__UINTMAX_C_SUFFIX__=UL
+__UINTMAX_FMTX__="lX"
+__UINTMAX_FMTo__="lo"
+__UINTMAX_FMTu__="lu"
+__UINTMAX_FMTx__="lx"
+__UINTMAX_MAX__=18446744073709551615UL
+__UINTMAX_TYPE__=long unsigned int
+__UINTPTR_FMTX__="lX"
+__UINTPTR_FMTo__="lo"
+__UINTPTR_FMTu__="lu"
+__UINTPTR_FMTx__="lx"
+__UINTPTR_MAX__=18446744073709551615UL
+__UINTPTR_TYPE__=long unsigned int
+__UINTPTR_WIDTH__=64
+__UINT_FAST64_FMTX__="lX"
+__UINT_FAST64_FMTo__="lo"
+__UINT_FAST64_FMTu__="lu"
+__UINT_FAST64_FMTx__="lx"
+__UINT_FAST64_MAX__=18446744073709551615UL
+__UINT_FAST64_TYPE__=long unsigned int
+__UINT_LEAST64_FMTX__="lX"
+__UINT_LEAST64_FMTo__="lo"
+__UINT_LEAST64_FMTu__="lu"
+__UINT_LEAST64_FMTx__="lx"
+__UINT_LEAST64_MAX__=18446744073709551615UL
+__UINT_LEAST64_TYPE__=long unsigned int
+"""
+
+priv const prof_common_arm64_x86_x64: str = """
+__GCC_ASM_FLAG_OUTPUTS__=1
+__GCC_HAVE_DWARF2_CFI_ASM=1
+"""
+
+priv const prof_common_x64: str = """
+__CRC32__=1
+__FXSR__=1
+__POPCNT__=1
+__SSE4_1__=1
+__SSE4_2__=1
+__amd64=1
+__amd64__=1
+__k8=1
+__k8__=1
+__tune_k8__=1
+__x86_64=1
+__x86_64__=1
+"""
+
+priv const prof_common_x86: str = """
+__BIGGEST_ALIGNMENT__=4
+__LAHF_SAHF__=1
+__i386=1
+__i386__=1
+__i686=1
+__i686__=1
+__pentiumpro=1
+__pentiumpro__=1
+__tune_i686__=1
+__tune_pentiumpro__=1
+"""
+
+priv const prof_common_x86_x64: str = """
+__BITINT_MAXWIDTH__=8388608
+__FLOAT128__=1
+__MMX__=1
+__NO_MATH_INLINES=1
+__SEG_FS=1
+__SEG_GS=1
+__SIZEOF_FLOAT128__=16
+__SSE2_MATH__=1
+__SSE2__=1
+__SSE3__=1
+__SSE_MATH__=1
+__SSE__=1
+__SSSE3__=1
+__WCHAR_MAX__=2147483647
+__WCHAR_TYPE__=int
+__code_model_small__=1
+__seg_fs=__attribute__((address_space(257)))
+__seg_gs=__attribute__((address_space(256)))
+"""
+
 priv const prof_c: str = """
 __GNUC_STDC_INLINE__=1
 __STDC_VERSION__=201710L
+"""
+
+priv const prof_cpp_common_arm_x86: str = """
+__STDCPP_DEFAULT_NEW_ALIGNMENT__=8U
 """
 
 priv const prof_cpp_common: str = """
@@ -667,7 +925,6 @@ __GNUC_GNU_INLINE__=1
 __GNUG__=4
 __GXX_EXPERIMENTAL_CXX0X__=1
 __GXX_WEAK__=1
-__STDCPP_DEFAULT_NEW_ALIGNMENT__=16UL
 __STDCPP_THREADS__=1
 __cpp_aggregate_bases=201603L
 __cpp_aggregate_nsdmi=201304L
@@ -719,6 +976,10 @@ __cpp_variadic_using=201611L
 __private_extern__=extern
 """
 
+priv const prof_cpp_common_arm64_x64: str = """
+__STDCPP_DEFAULT_NEW_ALIGNMENT__=16UL
+"""
+
 priv const prof_cpp17: str = """
 __cplusplus=201703L
 __cpp_constexpr=201603L
@@ -746,10 +1007,18 @@ __cpp_init_captures=201803L
 __cpp_using_enum=201907L
 """
 
+priv const prof_has_attribute_both_1_arm: str = """
+|__clang_arm_mve_strict_polymorphism|cmse_nonsecure_call|cmse_nonsecure_entry|interrupt|
+"""
+
+priv const prof_has_attribute_both_1_arm64_arm: str = """
+|__clang_arm_builtin_alias|
+"""
+
 priv const prof_has_attribute_both_1: str = """
-|NSObject|__clang_arm_builtin_alias|__const|aarch64_sve_pcs|aarch64_vector_pcs|abi_tag|acquire_capability|
-|acquire_handle|acquire_shared_capability|acquired_after|acquired_before|address_space|alias|align_value|
-|aligned|alloc_align|alloc_size|always_destroy|always_inline|amdgpu_flat_work_group_size|amdgpu_kernel|
+|NSObject|__const|aarch64_sve_pcs|aarch64_vector_pcs|abi_tag|acquire_capability|acquire_handle|
+|acquire_shared_capability|acquired_after|acquired_before|address_space|alias|align_value|aligned|
+|alloc_align|alloc_size|always_destroy|always_inline|amdgpu_flat_work_group_size|amdgpu_kernel|
 |amdgpu_num_sgpr|amdgpu_num_vgpr|amdgpu_waves_per_eu|analyzer_noreturn|annotate|argument_with_type_tag|
 |arm_sve_vector_bits|artificial|assert_capability|assert_exclusive_lock|assert_shared_capability|
 |assert_shared_lock|assume|assume_aligned|availability|available_only_in_default_eval_method|blocks|bounded|
@@ -782,330 +1051,180 @@ priv const prof_has_attribute_both_1: str = """
 |opencl_global|opencl_global_device|opencl_global_host|opencl_local|opencl_private|opencl_unroll_hint|
 |optnone|os_consumed|os_consumes_this|os_returns_not_retained|os_returns_retained|
 |os_returns_retained_on_non_zero|os_returns_retained_on_zero|overloadable|ownership_holds|ownership_returns|
-|ownership_takes|packed|param_typestate|pascal|pass_dynamic_object_size|pass_object_size|
-|patchable_function_entry|pcs|pointer_with_type_tag|preferred_name|preferred_type|preserve_all|preserve_most|
-|pt_guarded_by|pt_guarded_var|pure|randomize_layout|regcall|regparm|reinitializes|release_capability|
-|release_generic_capability|release_handle|release_shared_capability|reqd_work_group_size|
-|require_constant_initialization|requires_capability|requires_shared_capability|retain|return_typestate|
-|returns_nonnull|returns_twice|riscv_rvv_vector_bits|scoped_lockable|section|selectany|sentinel|
-|set_typestate|shared|shared_capability|shared_lock_function|shared_locks_required|shared_trylock_function|
-|speculative_load_hardening|standalone_debug|stdcall|suppress|swift_async|swift_async_context|
-|swift_async_error|swift_async_name|swift_attr|swift_bridge|swift_bridged_typedef|swift_context|swift_error|
-|swift_error_result|swift_indirect_result|swift_name|swift_newtype|swift_objc_members|swift_private|
-|swift_wrapper|swiftasynccall|swiftcall|sycl_kernel|sycl_special_class|sysv_abi|target|target_clones|
-|target_version|test_typestate|thiscall|tls_model|transparent_union|trivial_abi|try_acquire_capability|
+|ownership_takes|packed|param_typestate|pascal|pass_dynamic_object_size|pass_object_size|pcs|
+|pointer_with_type_tag|preferred_name|preferred_type|preserve_all|preserve_most|pt_guarded_by|pt_guarded_var|
+|pure|randomize_layout|regcall|regparm|reinitializes|release_capability|release_generic_capability|
+|release_handle|release_shared_capability|reqd_work_group_size|require_constant_initialization|
+|requires_capability|requires_shared_capability|retain|return_typestate|returns_nonnull|returns_twice|
+|riscv_rvv_vector_bits|scoped_lockable|section|selectany|sentinel|set_typestate|shared|shared_capability|
+|shared_lock_function|shared_locks_required|shared_trylock_function|speculative_load_hardening|
+|standalone_debug|stdcall|suppress|swift_async|swift_async_context|swift_async_error|swift_async_name|
+|swift_attr|swift_bridge|swift_bridged_typedef|swift_context|swift_error|swift_error_result|
+|swift_indirect_result|swift_name|swift_newtype|swift_objc_members|swift_private|swift_wrapper|
+|swiftasynccall|swiftcall|sycl_kernel|sycl_special_class|sysv_abi|target|target_clones|target_version|
+|test_typestate|thiscall|tls_model|transparent_union|trivial_abi|try_acquire_capability|
 |try_acquire_shared_capability|type_tag_for_datatype|type_visibility|unavailable|uninitialized|
 |unlock_function|unsafe_buffer_usage|unused|use_handle|used|using_if_exists|vec_type_hint|vecreturn|
 |vector_size|vectorcall|visibility|warn_unused|warn_unused_result|warning|weak|weak_import|weakref|
 |work_group_size_hint|xray_always_instrument|xray_log_args|xray_never_instrument|zero_call_used_regs|
 """
 
+priv const prof_has_attribute_both_1_arm64_x86_x64: str = """
+|patchable_function_entry|
+"""
+
+priv const prof_has_attribute_both_1_x86_x64: str = """
+|force_align_arg_pointer|function_return|no_caller_saved_registers|nocf_check|
+"""
+
 priv const prof_has_attribute_both_20230206: str = """
 |external_source_symbol|
 """
 
-priv const prof_has_builtin_both_1_len1: str = """
-|_Exit|abort|abs|acos|acosf|acosh|acosl|asin|asinf|asinh|asinl|atan|atan2|atanf|atanh|atanl|cabs|cabsf|cabsl|
-|cacos|carg|cargf|cargl|casin|catan|cbrt|cbrtf|cbrtl|ccos|ccosf|ccosh|ccosl|ceil|ceilf|ceill|cexp|cexpf|
-|cexpl|cimag|clog|clogf|clogl|conj|conjf|conjl|cos|cosf|cosh|coshf|coshl|cosl|cpow|cpowf|cpowl|cproj|creal|
-|csin|csinf|csinh|csinl|csqrt|ctan|ctanf|ctanh|ctanl|erf|erfc|erfcf|erfcl|erff|erfl|exit|exp|exp2|exp2f|
-|exp2l|expf|expl|expm1|fabs|fabsf|fabsl|fdim|fdimf|fdiml|floor|fma|fmaf|fmal|fmax|fmaxf|fmaxl|fmin|fminf|
-|fminl|fmod|fmodf|fmodl|fopen|fread|free|frexp|hypot|ilogb|labs|ldexp|llabs|log|log10|log1p|log2|log2f|log2l|
-|logb|logbf|logbl|logf|logl|lrint|modf|modff|modfl|nan|nanf|nanl|pow|powf|powl|rint|rintf|rintl|round|scanf|
-|sin|sinf|sinh|sinhf|sinhl|sinl|sqrt|sqrtf|sqrtl|tan|tanf|tanh|tanhf|tanhl|tanl|trunc|vfork|
+priv const prof_has_builtin_both_1_arm: str = """
+|__builtin_arm_cdp|__builtin_arm_cdp2|__builtin_arm_cmse_TT|__builtin_arm_cmse_TTA|__builtin_arm_cmse_TTAT|
+|__builtin_arm_cmse_TTT|__builtin_arm_dbg|__builtin_arm_get_fpscr|__builtin_arm_ldc|__builtin_arm_ldc2|
+|__builtin_arm_ldc2l|__builtin_arm_ldcl|__builtin_arm_ldrexd|__builtin_arm_mcr|__builtin_arm_mcr2|
+|__builtin_arm_mcrr|__builtin_arm_mcrr2|__builtin_arm_mrc|__builtin_arm_mrc2|__builtin_arm_mrrc|
+|__builtin_arm_mrrc2|__builtin_arm_qadd|__builtin_arm_qadd16|__builtin_arm_qadd8|__builtin_arm_qasx|
+|__builtin_arm_qdbl|__builtin_arm_qsax|__builtin_arm_qsub|__builtin_arm_qsub16|__builtin_arm_qsub8|
+|__builtin_arm_sadd16|__builtin_arm_sadd8|__builtin_arm_sasx|__builtin_arm_sel|__builtin_arm_set_fpscr|
+|__builtin_arm_shadd16|__builtin_arm_shadd8|__builtin_arm_shasx|__builtin_arm_shsax|__builtin_arm_shsub16|
+|__builtin_arm_shsub8|__builtin_arm_smlabb|__builtin_arm_smlabt|__builtin_arm_smlad|__builtin_arm_smladx|
+|__builtin_arm_smlald|__builtin_arm_smlaldx|__builtin_arm_smlatb|__builtin_arm_smlatt|__builtin_arm_smlawb|
+|__builtin_arm_smlawt|__builtin_arm_smlsd|__builtin_arm_smlsdx|__builtin_arm_smlsld|__builtin_arm_smlsldx|
+|__builtin_arm_smuad|__builtin_arm_smuadx|__builtin_arm_smulbb|__builtin_arm_smulbt|__builtin_arm_smultb|
+|__builtin_arm_smultt|__builtin_arm_smulwb|__builtin_arm_smulwt|__builtin_arm_smusd|__builtin_arm_smusdx|
+|__builtin_arm_ssat|__builtin_arm_ssat16|__builtin_arm_ssax|__builtin_arm_ssub16|__builtin_arm_ssub8|
+|__builtin_arm_stc|__builtin_arm_stc2|__builtin_arm_stc2l|__builtin_arm_stcl|__builtin_arm_strexd|
+|__builtin_arm_sxtab16|__builtin_arm_sxtb16|__builtin_arm_uadd16|__builtin_arm_uadd8|__builtin_arm_uasx|
+|__builtin_arm_uhadd16|__builtin_arm_uhadd8|__builtin_arm_uhasx|__builtin_arm_uhsax|__builtin_arm_uhsub16|
+|__builtin_arm_uhsub8|__builtin_arm_uqadd16|__builtin_arm_uqadd8|__builtin_arm_uqasx|__builtin_arm_uqsax|
+|__builtin_arm_uqsub16|__builtin_arm_uqsub8|__builtin_arm_usad8|__builtin_arm_usada8|__builtin_arm_usat|
+|__builtin_arm_usat16|__builtin_arm_usax|__builtin_arm_usub16|__builtin_arm_usub8|__builtin_arm_uxtab16|
+|__builtin_arm_uxtb16|__builtin_arm_vcvtr_d|__builtin_arm_vcvtr_f|
 """
 
-priv const prof_has_builtin_both_1_len2: str = """
-|__cospi|__cospif|__exp10|__exp10f|__finite|__finitef|__finitel|__sinpi|__sinpif|__tanpi|__tanpif|_setjmp|
-|acoshf|acoshl|asinhf|asinhl|atan2f|atan2l|atanhf|atanhl|cacosf|cacosh|cacoshf|cacoshl|cacosl|calloc|casinf|
-|casinh|casinhf|casinhl|casinl|catanf|catanh|catanhf|catanhl|catanl|ccoshf|ccoshl|cimagf|cimagl|copysign|
-|copysignf|copysignl|cprojf|cprojl|crealf|creall|csinhf|csinhl|csqrtf|csqrtl|ctanhf|ctanhl|expm1f|expm1l|
-|floorf|floorl|fprintf|frexpf|frexpl|fscanf|fwrite|hypotf|hypotl|ilogbf|ilogbl|isalnum|isalpha|isblank|
-|iscntrl|isdigit|isgraph|islower|isprint|ispunct|isspace|isupper|isxdigit|ldexpf|ldexpl|lgamma|lgammaf|
-|lgammal|llrint|llrintf|llrintl|llround|llroundf|llroundl|log10f|log10l|log1pf|log1pl|longjmp|lrintf|lrintl|
-|lround|lroundf|lroundl|malloc|memchr|memcmp|memcpy|memmove|memset|nearbyint|nextafter|printf|realloc|
-|remainder|remquo|remquof|remquol|roundeven|roundf|roundl|savectx|scalbln|scalblnf|scalblnl|scalbn|scalbnf|
-|scalbnl|setjmp|sigsetjmp|snprintf|sprintf|sscanf|strcat|strchr|strcmp|strcpy|strcspn|strerror|strlen|
-|strncat|strncmp|strncpy|strpbrk|strrchr|strspn|strstr|strtod|strtof|strtok|strtol|strtold|strtoll|strtoul|
-|strtoull|strxfrm|tgamma|tgammaf|tgammal|tolower|toupper|truncf|truncl|va_copy|va_end|va_start|vfprintf|
-|vfscanf|vprintf|vscanf|vsnprintf|vsprintf|vsscanf|wcschr|wcscmp|wcslen|wcsncmp|wmemchr|wmemcmp|wmemcpy|
-|wmemmove|
+priv const prof_has_builtin_both_1_arm64: str = """
+|__builtin_arm_rbit64|__builtin_arm_tcancel|__builtin_arm_tcommit|__builtin_arm_tstart|__builtin_arm_ttest|
 """
 
-priv const prof_has_builtin_both_1_len3: str = """
-|__atomic_load|__builtin_abs|__builtin_clz|__builtin_cos|__builtin_ctz|__builtin_erf|__builtin_exp|
-|__builtin_ffs|__builtin_fma|__builtin_inf|__builtin_log|__builtin_nan|__builtin_pow|__builtin_sin|
-|__builtin_tan|__clear_cache|__sigsetjmp|__sync_swap|__sync_swap_1|__sync_swap_2|__sync_swap_4|__sync_swap_8|
-|aligned_alloc|getcontext|nearbyintf|nearbyintl|nextafterf|nextafterl|nexttoward|nexttowardf|nexttowardl|
-|remainderf|remainderl|roundevenf|roundevenl|
+priv const prof_has_builtin_both_1_arm64_arm_len3: str = """
+|__clear_cache|
 """
 
-priv const prof_has_builtin_both_1_len4: str = """
-|__atomic_clear|__atomic_exchange|__atomic_fetch_or|__atomic_load_n|__atomic_or_fetch|__atomic_store|
-|__atomic_store_n|__builtin_COLUMN|__builtin_FILE|__builtin_LINE|__builtin_abort|__builtin_acos|
-|__builtin_acosf|__builtin_acosh|__builtin_acoshf|__builtin_acoshl|__builtin_acosl|__builtin_addc|
-|__builtin_addcb|__builtin_addcl|__builtin_addcll|__builtin_addcs|__builtin_alloca|__builtin_arm_cls|
-|__builtin_arm_clz|__builtin_arm_dmb|__builtin_arm_dsb|__builtin_arm_isb|__builtin_arm_nop|__builtin_arm_rsr|
-|__builtin_arm_sev|__builtin_arm_wfe|__builtin_arm_wfi|__builtin_arm_wsr|__builtin_asin|__builtin_asinf|
-|__builtin_asinh|__builtin_asinhf|__builtin_asinhl|__builtin_asinl|__builtin_assume|__builtin_atan|
-|__builtin_atan2|__builtin_atan2f|__builtin_atan2l|__builtin_atanf|__builtin_atanh|__builtin_atanhf|
-|__builtin_atanhl|__builtin_atanl|__builtin_bcmp|__builtin_bcopy|__builtin_bswap16|__builtin_bswap32|
-|__builtin_bswap64|__builtin_bzero|__builtin_cabs|__builtin_cabsf|__builtin_cabsl|__builtin_cacos|
-|__builtin_cacosf|__builtin_cacosh|__builtin_cacoshf|__builtin_cacoshl|__builtin_cacosl|__builtin_calloc|
-|__builtin_carg|__builtin_cargf|__builtin_cargl|__builtin_casin|__builtin_casinf|__builtin_casinh|
-|__builtin_casinhf|__builtin_casinhl|__builtin_casinl|__builtin_catan|__builtin_catanf|__builtin_catanh|
-|__builtin_catanhf|__builtin_catanhl|__builtin_catanl|__builtin_cbrt|__builtin_cbrtf|__builtin_cbrtl|
-|__builtin_ccos|__builtin_ccosf|__builtin_ccosh|__builtin_ccoshf|__builtin_ccoshl|__builtin_ccosl|
-|__builtin_ceil|__builtin_ceilf|__builtin_ceilf16|__builtin_ceill|__builtin_cexp|__builtin_cexpf|
-|__builtin_cexpl|__builtin_cimag|__builtin_cimagf|__builtin_cimagl|__builtin_clog|__builtin_clogf|
-|__builtin_clogl|__builtin_clrsb|__builtin_clrsbl|__builtin_clrsbll|__builtin_clzl|__builtin_clzll|
-|__builtin_clzs|__builtin_complex|__builtin_conj|__builtin_conjf|__builtin_conjl|__builtin_cosf|
-|__builtin_cosf128|__builtin_cosf16|__builtin_cosh|__builtin_coshf|__builtin_coshl|__builtin_cosl|
-|__builtin_cpow|__builtin_cpowf|__builtin_cpowl|__builtin_cproj|__builtin_cprojf|__builtin_cprojl|
-|__builtin_creal|__builtin_crealf|__builtin_creall|__builtin_csin|__builtin_csinf|__builtin_csinh|
-|__builtin_csinhf|__builtin_csinhl|__builtin_csinl|__builtin_csqrt|__builtin_csqrtf|__builtin_csqrtl|
-|__builtin_ctan|__builtin_ctanf|__builtin_ctanh|__builtin_ctanhf|__builtin_ctanhl|__builtin_ctanl|
-|__builtin_ctzl|__builtin_ctzll|__builtin_ctzs|__builtin_erfc|__builtin_erfcf|__builtin_erfcl|__builtin_erff|
-|__builtin_erff128|__builtin_erfl|__builtin_exp10|__builtin_exp10f|__builtin_exp10l|__builtin_exp2|
-|__builtin_exp2f|__builtin_exp2f16|__builtin_exp2l|__builtin_expect|__builtin_expf|__builtin_expf128|
-|__builtin_expf16|__builtin_expl|__builtin_expm1|__builtin_expm1f|__builtin_expm1l|__builtin_fabs|
-|__builtin_fabsf|__builtin_fabsf16|__builtin_fabsl|__builtin_fdim|__builtin_fdimf|__builtin_fdiml|
-|__builtin_ffsl|__builtin_ffsll|__builtin_floor|__builtin_floorf|__builtin_floorl|__builtin_fmaf|
-|__builtin_fmaf128|__builtin_fmaf16|__builtin_fmal|__builtin_fmax|__builtin_fmaxf|__builtin_fmaxf16|
-|__builtin_fmaxl|__builtin_fmin|__builtin_fminf|__builtin_fminf16|__builtin_fminl|__builtin_fmod|
-|__builtin_fmodf|__builtin_fmodf16|__builtin_fmodl|__builtin_fprintf|__builtin_free|__builtin_frexp|
-|__builtin_frexpf|__builtin_frexpl|__builtin_fscanf|__builtin_hypot|__builtin_hypotf|__builtin_hypotl|
-|__builtin_ilogb|__builtin_ilogbf|__builtin_ilogbl|__builtin_index|__builtin_inff|__builtin_inff128|
-|__builtin_inff16|__builtin_infl|__builtin_isinf|__builtin_isless|__builtin_isnan|__builtin_iszero|
-|__builtin_labs|__builtin_launder|__builtin_ldexp|__builtin_ldexpf|__builtin_ldexpl|__builtin_lgamma|
-|__builtin_lgammaf|__builtin_lgammal|__builtin_llabs|__builtin_llrint|__builtin_llrintf|__builtin_llrintl|
-|__builtin_llround|__builtin_log10|__builtin_log10f|__builtin_log10l|__builtin_log1p|__builtin_log1pf|
-|__builtin_log1pl|__builtin_log2|__builtin_log2f|__builtin_log2f16|__builtin_log2l|__builtin_logb|
-|__builtin_logbf|__builtin_logbl|__builtin_logf|__builtin_logf128|__builtin_logf16|__builtin_logl|
-|__builtin_longjmp|__builtin_lrint|__builtin_lrintf|__builtin_lrintl|__builtin_lround|__builtin_lroundf|
-|__builtin_lroundl|__builtin_malloc|__builtin_memchr|__builtin_memcmp|__builtin_memcpy|__builtin_memmove|
-|__builtin_mempcpy|__builtin_memset|__builtin_modf|__builtin_modff|__builtin_modfl|__builtin_nanf|
-|__builtin_nanf128|__builtin_nanf16|__builtin_nanl|__builtin_nans|__builtin_nansf|__builtin_nansf16|
-|__builtin_nansl|__builtin_parity|__builtin_parityl|__builtin_powf|__builtin_powf128|__builtin_powf16|
-|__builtin_powi|__builtin_powif|__builtin_powil|__builtin_powl|__builtin_printf|__builtin_realloc|
-|__builtin_remquo|__builtin_remquof|__builtin_remquol|__builtin_rindex|__builtin_rint|__builtin_rintf|
-|__builtin_rintf16|__builtin_rintl|__builtin_round|__builtin_roundf|__builtin_roundl|__builtin_scalbln|
-|__builtin_scalbn|__builtin_scalbnf|__builtin_scalbnl|__builtin_scanf|__builtin_setjmp|__builtin_signbit|
-|__builtin_sinf|__builtin_sinf128|__builtin_sinf16|__builtin_sinh|__builtin_sinhf|__builtin_sinhl|
-|__builtin_sinl|__builtin_sprintf|__builtin_sqrt|__builtin_sqrtf|__builtin_sqrtf16|__builtin_sqrtl|
-|__builtin_sscanf|__builtin_stpcpy|__builtin_stpncpy|__builtin_strcat|__builtin_strchr|__builtin_strcmp|
-|__builtin_strcpy|__builtin_strcspn|__builtin_strdup|__builtin_strlen|__builtin_strncat|__builtin_strncmp|
-|__builtin_strncpy|__builtin_strndup|__builtin_strpbrk|__builtin_strrchr|__builtin_strspn|__builtin_strstr|
-|__builtin_subc|__builtin_subcb|__builtin_subcl|__builtin_subcll|__builtin_subcs|__builtin_tanf|
-|__builtin_tanf128|__builtin_tanh|__builtin_tanhf|__builtin_tanhl|__builtin_tanl|__builtin_tgamma|
-|__builtin_tgammaf|__builtin_tgammal|__builtin_trap|__builtin_trunc|__builtin_truncf|__builtin_truncl|
-|__builtin_va_arg|__builtin_va_copy|__builtin_va_end|__builtin_vfscanf|__builtin_vprintf|__builtin_vscanf|
-|__builtin_vsscanf|__builtin_wcschr|__builtin_wcscmp|__builtin_wcslen|__builtin_wcsncmp|__builtin_wmemchr|
-|__builtin_wmemcmp|__builtin_wmemcpy|__c11_atomic_init|__c11_atomic_load|__hip_atomic_load|__is_destructible|
-|__sync_swap_16|__xray_typedevent|
+priv const prof_has_builtin_both_1_arm64_arm_len4: str = """
+|__builtin_arm_cls|__builtin_arm_clz|__builtin_arm_dmb|__builtin_arm_dsb|__builtin_arm_isb|__builtin_arm_nop|
+|__builtin_arm_rsr|__builtin_arm_sev|__builtin_arm_wfe|__builtin_arm_wfi|__builtin_arm_wsr|
 """
 
-priv const prof_has_builtin_both_1_len5: str = """
-|_Block_object_assign|_Block_object_dispose|__arithmetic_fence|__atomic_add_fetch|__atomic_and_fetch|
-|__atomic_exchange_n|__atomic_fetch_add|__atomic_fetch_and|__atomic_fetch_max|__atomic_fetch_min|
-|__atomic_fetch_nand|__atomic_fetch_sub|__atomic_fetch_xor|__atomic_is_lock_free|__atomic_max_fetch|
-|__atomic_min_fetch|__atomic_nand_fetch|__atomic_signal_fence|__atomic_sub_fetch|__atomic_test_and_set|
-|__atomic_thread_fence|__atomic_xor_fetch|__builtin_FILE_NAME|__builtin_FUNCTION|__builtin_acosf128|
-|__builtin_acoshf128|__builtin_addressof|__builtin_align_down|__builtin_align_up|__builtin_annotation|
+priv const prof_has_builtin_both_1_arm64_arm_len5: str = """
 |__builtin_arm_clrex|__builtin_arm_cls64|__builtin_arm_clz64|__builtin_arm_ldaex|__builtin_arm_ldrex|
-|__builtin_arm_rbit|__builtin_arm_rbit64|__builtin_arm_rsr64|__builtin_arm_rsrp|__builtin_arm_sevl|
-|__builtin_arm_stlex|__builtin_arm_strex|__builtin_arm_tcancel|__builtin_arm_tcommit|__builtin_arm_tstart|
-|__builtin_arm_ttest|__builtin_arm_wsr64|__builtin_arm_wsrp|__builtin_arm_yield|__builtin_asinf128|
-|__builtin_asinhf128|__builtin_atan2f128|__builtin_atanf128|__builtin_atanhf128|__builtin_available|
-|__builtin_bit_cast|__builtin_bitreverse8|__builtin_cbrtf128|__builtin_ceilf128|__builtin_char_memchr|
-|__builtin_choose_expr|__builtin_constant_p|__builtin_copysign|__builtin_copysignf|__builtin_copysignf16|
-|__builtin_copysignl|__builtin_coshf128|__builtin_debugtrap|__builtin_dump_struct|__builtin_dwarf_cfa|
-|__builtin_eh_return|__builtin_erfcf128|__builtin_exp10f128|__builtin_exp10f16|__builtin_exp2f128|
-|__builtin_expm1f128|__builtin_fabsf128|__builtin_fdimf128|__builtin_floorf128|__builtin_floorf16|
-|__builtin_flt_rounds|__builtin_fmaxf128|__builtin_fminf128|__builtin_fmodf128|__builtin_fpclassify|
-|__builtin_frexpf128|__builtin_frexpf16|__builtin_huge_val|__builtin_huge_valf|__builtin_huge_valf16|
-|__builtin_huge_vall|__builtin_hypotf128|__builtin_ilogbf128|__builtin_is_aligned|__builtin_isfinite|
-|__builtin_isfpclass|__builtin_isgreater|__builtin_isinf_sign|__builtin_islessequal|__builtin_isnormal|
-|__builtin_issignaling|__builtin_issubnormal|__builtin_isunordered|__builtin_ldexpf128|__builtin_ldexpf16|
-|__builtin_lgammaf128|__builtin_llrintf128|__builtin_llroundf|__builtin_llroundf128|__builtin_llroundl|
-|__builtin_log10f128|__builtin_log10f16|__builtin_log1pf128|__builtin_log2f128|__builtin_logbf128|
-|__builtin_lrintf128|__builtin_lroundf128|__builtin_modff128|__builtin_ms_va_copy|__builtin_ms_va_end|
-|__builtin_ms_va_start|__builtin_nansf128|__builtin_nearbyint|__builtin_nearbyintf|__builtin_nearbyintl|
-|__builtin_neon_vabd_v|__builtin_neon_vabs_v|__builtin_neon_vadd_v|__builtin_neon_vbsl_v|
-|__builtin_neon_vcls_v|__builtin_neon_vclz_v|__builtin_neon_vcnt_v|__builtin_neon_vext_v|
-|__builtin_neon_vfma_v|__builtin_neon_vld1_v|__builtin_neon_vld2_v|__builtin_neon_vld3_v|
-|__builtin_neon_vld4_v|__builtin_neon_vmax_v|__builtin_neon_vmin_v|__builtin_neon_vmul_v|
-|__builtin_neon_vrnd_v|__builtin_neon_vshl_v|__builtin_neon_vst1_v|__builtin_neon_vst2_v|
-|__builtin_neon_vst3_v|__builtin_neon_vst4_v|__builtin_neon_vtrn_v|__builtin_neon_vtst_v|
-|__builtin_neon_vuzp_v|__builtin_neon_vzip_v|__builtin_nextafter|__builtin_nextafterf|__builtin_nextafterl|
-|__builtin_nexttoward|__builtin_nexttowardf|__builtin_nexttowardl|__builtin_object_size|__builtin_offsetof|
-|__builtin_parityll|__builtin_popcount|__builtin_popcountl|__builtin_popcountll|__builtin_prefetch|
-|__builtin_reduce_add|__builtin_reduce_and|__builtin_reduce_max|__builtin_reduce_min|__builtin_reduce_mul|
-|__builtin_reduce_or|__builtin_reduce_xor|__builtin_remainder|__builtin_remainderf|__builtin_remainderl|
-|__builtin_remquof128|__builtin_rintf128|__builtin_rotateleft8|__builtin_roundeven|__builtin_roundevenf|
-|__builtin_roundevenl|__builtin_roundf128|__builtin_roundf16|__builtin_scalblnf|__builtin_scalblnf128|
-|__builtin_scalblnl|__builtin_scalbnf128|__builtin_signbitf|__builtin_signbitl|__builtin_sinhf128|
-|__builtin_snprintf|__builtin_sponentry|__builtin_sqrtf128|__builtin_strcasecmp|__builtin_strncasecmp|
-|__builtin_tanhf128|__builtin_tgammaf128|__builtin_truncf128|__builtin_truncf16|__builtin_unreachable|
-|__builtin_unwind_init|__builtin_va_start|__builtin_vfprintf|__builtin_vsnprintf|__builtin_vsprintf|
-|__builtin_wmemmove|__c11_atomic_exchange|__c11_atomic_fetch_or|__c11_atomic_store|__hip_atomic_exchange|
-|__hip_atomic_fetch_or|__hip_atomic_store|__opencl_atomic_init|__opencl_atomic_load|__opencl_atomic_store|
-|__scoped_atomic_load|__scoped_atomic_store|__sync_add_and_fetch|__sync_and_and_fetch|__sync_fetch_and_add|
-|__sync_fetch_and_and|__sync_fetch_and_max|__sync_fetch_and_min|__sync_fetch_and_nand|__sync_fetch_and_or|
-|__sync_fetch_and_or_1|__sync_fetch_and_or_2|__sync_fetch_and_or_4|__sync_fetch_and_or_8|
-|__sync_fetch_and_sub|__sync_fetch_and_umax|__sync_fetch_and_umin|__sync_fetch_and_xor|__sync_lock_release|
-|__sync_lock_release_1|__sync_lock_release_2|__sync_lock_release_4|__sync_lock_release_8|
-|__sync_nand_and_fetch|__sync_or_and_fetch|__sync_or_and_fetch_1|__sync_or_and_fetch_2|__sync_or_and_fetch_4|
-|__sync_or_and_fetch_8|__sync_sub_and_fetch|__sync_synchronize|__sync_xor_and_fetch|__xray_customevent|
+|__builtin_arm_rbit|__builtin_arm_rsr64|__builtin_arm_rsrp|__builtin_arm_sevl|__builtin_arm_stlex|
+|__builtin_arm_strex|__builtin_arm_wsr64|__builtin_arm_wsrp|__builtin_arm_yield|__builtin_neon_vabd_v|
+|__builtin_neon_vabs_v|__builtin_neon_vadd_v|__builtin_neon_vbsl_v|__builtin_neon_vcls_v|
+|__builtin_neon_vclz_v|__builtin_neon_vcnt_v|__builtin_neon_vext_v|__builtin_neon_vfma_v|
+|__builtin_neon_vld1_v|__builtin_neon_vld2_v|__builtin_neon_vld3_v|__builtin_neon_vld4_v|
+|__builtin_neon_vmax_v|__builtin_neon_vmin_v|__builtin_neon_vmul_v|__builtin_neon_vrnd_v|
+|__builtin_neon_vshl_v|__builtin_neon_vst1_v|__builtin_neon_vst2_v|__builtin_neon_vst3_v|
+|__builtin_neon_vst4_v|__builtin_neon_vtrn_v|__builtin_neon_vtst_v|__builtin_neon_vuzp_v|
+|__builtin_neon_vzip_v|__builtin_sponentry|
 """
 
-priv const prof_has_builtin_both_1_len6: str = """
-|__atomic_always_lock_free|__atomic_compare_exchange|__builtin___clear_cache|__builtin___fprintf_chk|
-|__builtin___memccpy_chk|__builtin___memcpy_chk|__builtin___memmove_chk|__builtin___mempcpy_chk|
-|__builtin___memset_chk|__builtin___printf_chk|__builtin___snprintf_chk|__builtin___sprintf_chk|
-|__builtin___stpcpy_chk|__builtin___stpncpy_chk|__builtin___strcat_chk|__builtin___strcpy_chk|
-|__builtin___strncat_chk|__builtin___strncpy_chk|__builtin___vfprintf_chk|__builtin___vprintf_chk|
-|__builtin___vsnprintf_chk|__builtin___vsprintf_chk|__builtin_add_overflow|__builtin_arm_prefetch|
-|__builtin_assume_aligned|__builtin_bitreverse16|__builtin_bitreverse32|__builtin_bitreverse64|
-|__builtin_canonicalize|__builtin_canonicalizef|__builtin_canonicalizef16|__builtin_canonicalizel|
-|__builtin_classify_type|__builtin_convertvector|__builtin_copysignf128|__builtin_dwarf_sp_column|
-|__builtin_elementwise_abs|__builtin_elementwise_cos|__builtin_elementwise_exp|__builtin_elementwise_fma|
-|__builtin_elementwise_log|__builtin_elementwise_max|__builtin_elementwise_min|__builtin_elementwise_pow|
-|__builtin_elementwise_sin|__builtin_extend_pointer|__builtin_frame_address|__builtin_function_start|
-|__builtin_huge_valf128|__builtin_isgreaterequal|__builtin_islessgreater|__builtin_memcpy_inline|
-|__builtin_memset_inline|__builtin_mul_overflow|__builtin_nearbyintf128|__builtin_neon_vabdd_f64|
-|__builtin_neon_vabdq_v|__builtin_neon_vabds_f32|__builtin_neon_vabsd_s64|__builtin_neon_vabsq_v|
-|__builtin_neon_vaddd_s64|__builtin_neon_vaddd_u64|__builtin_neon_vaddhn_v|__builtin_neon_vaddlv_s16|
-|__builtin_neon_vaddlv_s32|__builtin_neon_vaddlv_s8|__builtin_neon_vaddlv_u16|__builtin_neon_vaddlv_u32|
-|__builtin_neon_vaddlv_u8|__builtin_neon_vaddlvq_s8|__builtin_neon_vaddlvq_u8|__builtin_neon_vaddq_p128|
-|__builtin_neon_vaddq_v|__builtin_neon_vaddv_f32|__builtin_neon_vaddv_s16|__builtin_neon_vaddv_s32|
-|__builtin_neon_vaddv_s8|__builtin_neon_vaddv_u16|__builtin_neon_vaddv_u32|__builtin_neon_vaddv_u8|
-|__builtin_neon_vaddvq_f32|__builtin_neon_vaddvq_f64|__builtin_neon_vaddvq_s16|__builtin_neon_vaddvq_s32|
-|__builtin_neon_vaddvq_s64|__builtin_neon_vaddvq_s8|__builtin_neon_vaddvq_u16|__builtin_neon_vaddvq_u32|
-|__builtin_neon_vaddvq_u64|__builtin_neon_vaddvq_u8|__builtin_neon_vbslq_v|__builtin_neon_vcage_v|
-|__builtin_neon_vcaged_f64|__builtin_neon_vcageq_v|__builtin_neon_vcages_f32|__builtin_neon_vcagt_v|
-|__builtin_neon_vcagtd_f64|__builtin_neon_vcagtq_v|__builtin_neon_vcagts_f32|__builtin_neon_vcale_v|
-|__builtin_neon_vcaled_f64|__builtin_neon_vcaleq_v|__builtin_neon_vcales_f32|__builtin_neon_vcalt_v|
-|__builtin_neon_vcaltd_f64|__builtin_neon_vcaltq_v|__builtin_neon_vcalts_f32|__builtin_neon_vceqd_f64|
-|__builtin_neon_vceqd_s64|__builtin_neon_vceqd_u64|__builtin_neon_vceqs_f32|__builtin_neon_vceqz_v|
-|__builtin_neon_vceqzd_f64|__builtin_neon_vceqzd_s64|__builtin_neon_vceqzd_u64|__builtin_neon_vceqzq_v|
-|__builtin_neon_vceqzs_f32|__builtin_neon_vcged_f64|__builtin_neon_vcged_s64|__builtin_neon_vcged_u64|
-|__builtin_neon_vcges_f32|__builtin_neon_vcgez_v|__builtin_neon_vcgezd_f64|__builtin_neon_vcgezd_s64|
-|__builtin_neon_vcgezq_v|__builtin_neon_vcgezs_f32|__builtin_neon_vcgtd_f64|__builtin_neon_vcgtd_s64|
-|__builtin_neon_vcgtd_u64|__builtin_neon_vcgts_f32|__builtin_neon_vcgtz_v|__builtin_neon_vcgtzd_f64|
-|__builtin_neon_vcgtzd_s64|__builtin_neon_vcgtzq_v|__builtin_neon_vcgtzs_f32|__builtin_neon_vcled_f64|
-|__builtin_neon_vcled_s64|__builtin_neon_vcled_u64|__builtin_neon_vcles_f32|__builtin_neon_vclez_v|
-|__builtin_neon_vclezd_f64|__builtin_neon_vclezd_s64|__builtin_neon_vclezq_v|__builtin_neon_vclezs_f32|
-|__builtin_neon_vclsq_v|__builtin_neon_vcltd_f64|__builtin_neon_vcltd_s64|__builtin_neon_vcltd_u64|
-|__builtin_neon_vclts_f32|__builtin_neon_vcltz_v|__builtin_neon_vcltzd_f64|__builtin_neon_vcltzd_s64|
-|__builtin_neon_vcltzq_v|__builtin_neon_vcltzs_f32|__builtin_neon_vclzq_v|__builtin_neon_vcntq_v|
-|__builtin_neon_vcvt_f32_v|__builtin_neon_vcvt_f64_v|__builtin_neon_vcvt_s32_v|__builtin_neon_vcvt_s64_v|
-|__builtin_neon_vcvt_u32_v|__builtin_neon_vcvt_u64_v|__builtin_neon_vextq_v|__builtin_neon_vfmaq_v|
-|__builtin_neon_vhadd_v|__builtin_neon_vhaddq_v|__builtin_neon_vhsub_v|__builtin_neon_vhsubq_v|
-|__builtin_neon_vld1_dup_v|__builtin_neon_vld1_x2_v|__builtin_neon_vld1_x3_v|__builtin_neon_vld1_x4_v|
-|__builtin_neon_vld1q_v|__builtin_neon_vld1q_x2_v|__builtin_neon_vld1q_x3_v|__builtin_neon_vld1q_x4_v|
-|__builtin_neon_vld2_dup_v|__builtin_neon_vld2q_v|__builtin_neon_vld3_dup_v|__builtin_neon_vld3q_v|
-|__builtin_neon_vld4_dup_v|__builtin_neon_vld4q_v|__builtin_neon_vldrq_p128|__builtin_neon_vmaxnm_v|
-|__builtin_neon_vmaxnmq_v|__builtin_neon_vmaxq_v|__builtin_neon_vmaxv_f32|__builtin_neon_vmaxv_s16|
-|__builtin_neon_vmaxv_s32|__builtin_neon_vmaxv_s8|__builtin_neon_vmaxv_u16|__builtin_neon_vmaxv_u32|
-|__builtin_neon_vmaxv_u8|__builtin_neon_vmaxvq_f32|__builtin_neon_vmaxvq_f64|__builtin_neon_vmaxvq_s16|
-|__builtin_neon_vmaxvq_s32|__builtin_neon_vmaxvq_s8|__builtin_neon_vmaxvq_u16|__builtin_neon_vmaxvq_u32|
-|__builtin_neon_vmaxvq_u8|__builtin_neon_vminnm_v|__builtin_neon_vminnmq_v|__builtin_neon_vminq_v|
-|__builtin_neon_vminv_f32|__builtin_neon_vminv_s16|__builtin_neon_vminv_s32|__builtin_neon_vminv_s8|
-|__builtin_neon_vminv_u16|__builtin_neon_vminv_u32|__builtin_neon_vminv_u8|__builtin_neon_vminvq_f32|
-|__builtin_neon_vminvq_f64|__builtin_neon_vminvq_s16|__builtin_neon_vminvq_s32|__builtin_neon_vminvq_s8|
-|__builtin_neon_vminvq_u16|__builtin_neon_vminvq_u32|__builtin_neon_vminvq_u8|__builtin_neon_vmovl_v|
-|__builtin_neon_vmovn_v|__builtin_neon_vmul_n_f64|__builtin_neon_vmull_v|__builtin_neon_vmulq_v|
-|__builtin_neon_vmulx_v|__builtin_neon_vmulxd_f64|__builtin_neon_vmulxq_v|__builtin_neon_vmulxs_f32|
-|__builtin_neon_vnegd_s64|__builtin_neon_vpadal_v|__builtin_neon_vpadalq_v|__builtin_neon_vpadd_v|
-|__builtin_neon_vpaddd_f64|__builtin_neon_vpaddd_s64|__builtin_neon_vpaddd_u64|__builtin_neon_vpaddl_v|
-|__builtin_neon_vpaddlq_v|__builtin_neon_vpaddq_v|__builtin_neon_vpadds_f32|__builtin_neon_vpmax_v|
-|__builtin_neon_vpmaxnm_v|__builtin_neon_vpmaxnmq_v|__builtin_neon_vpmaxq_v|__builtin_neon_vpmaxs_f32|
-|__builtin_neon_vpmin_v|__builtin_neon_vpminnm_v|__builtin_neon_vpminnmq_v|__builtin_neon_vpminq_v|
-|__builtin_neon_vpmins_f32|__builtin_neon_vqabs_v|__builtin_neon_vqabsb_s8|__builtin_neon_vqabsd_s64|
-|__builtin_neon_vqabsh_s16|__builtin_neon_vqabsq_v|__builtin_neon_vqabss_s32|__builtin_neon_vqadd_v|
-|__builtin_neon_vqaddb_s8|__builtin_neon_vqaddb_u8|__builtin_neon_vqaddd_s64|__builtin_neon_vqaddd_u64|
-|__builtin_neon_vqaddh_s16|__builtin_neon_vqaddh_u16|__builtin_neon_vqaddq_v|__builtin_neon_vqadds_s32|
-|__builtin_neon_vqadds_u32|__builtin_neon_vqdmlal_v|__builtin_neon_vqdmlsl_v|__builtin_neon_vqdmulh_v|
-|__builtin_neon_vqdmulhq_v|__builtin_neon_vqdmull_v|__builtin_neon_vqmovn_v|__builtin_neon_vqmovun_v|
-|__builtin_neon_vqneg_v|__builtin_neon_vqnegb_s8|__builtin_neon_vqnegd_s64|__builtin_neon_vqnegh_s16|
-|__builtin_neon_vqnegq_v|__builtin_neon_vqnegs_s32|__builtin_neon_vqrdmulh_v|__builtin_neon_vqrshl_v|
-|__builtin_neon_vqrshlb_s8|__builtin_neon_vqrshlb_u8|__builtin_neon_vqrshlq_v|__builtin_neon_vqshl_n_v|
-|__builtin_neon_vqshl_v|__builtin_neon_vqshlb_s8|__builtin_neon_vqshlb_u8|__builtin_neon_vqshld_s64|
-|__builtin_neon_vqshld_u64|__builtin_neon_vqshlh_s16|__builtin_neon_vqshlh_u16|__builtin_neon_vqshlq_n_v|
-|__builtin_neon_vqshlq_v|__builtin_neon_vqshls_s32|__builtin_neon_vqshls_u32|__builtin_neon_vqshlu_n_v|
-|__builtin_neon_vqshrn_n_v|__builtin_neon_vqsub_v|__builtin_neon_vqsubb_s8|__builtin_neon_vqsubb_u8|
-|__builtin_neon_vqsubd_s64|__builtin_neon_vqsubd_u64|__builtin_neon_vqsubh_s16|__builtin_neon_vqsubh_u16|
-|__builtin_neon_vqsubq_v|__builtin_neon_vqsubs_s32|__builtin_neon_vqsubs_u32|__builtin_neon_vqtbl1_v|
-|__builtin_neon_vqtbl1q_v|__builtin_neon_vqtbl2_v|__builtin_neon_vqtbl2q_v|__builtin_neon_vqtbl3_v|
-|__builtin_neon_vqtbl3q_v|__builtin_neon_vqtbl4_v|__builtin_neon_vqtbl4q_v|__builtin_neon_vqtbx1_v|
-|__builtin_neon_vqtbx1q_v|__builtin_neon_vqtbx2_v|__builtin_neon_vqtbx2q_v|__builtin_neon_vqtbx3_v|
-|__builtin_neon_vqtbx3q_v|__builtin_neon_vqtbx4_v|__builtin_neon_vqtbx4q_v|__builtin_neon_vraddhn_v|
-|__builtin_neon_vrbit_v|__builtin_neon_vrbitq_v|__builtin_neon_vrecpe_v|__builtin_neon_vrecpeq_v|
-|__builtin_neon_vrecps_v|__builtin_neon_vrecpsq_v|__builtin_neon_vrhadd_v|__builtin_neon_vrhaddq_v|
-|__builtin_neon_vrnda_v|__builtin_neon_vrndaq_v|__builtin_neon_vrndi_v|__builtin_neon_vrndiq_v|
-|__builtin_neon_vrndm_v|__builtin_neon_vrndmq_v|__builtin_neon_vrndn_v|__builtin_neon_vrndnq_v|
-|__builtin_neon_vrndns_f32|__builtin_neon_vrndp_v|__builtin_neon_vrndpq_v|__builtin_neon_vrndq_v|
-|__builtin_neon_vrndx_v|__builtin_neon_vrndxq_v|__builtin_neon_vrshl_v|__builtin_neon_vrshld_s64|
-|__builtin_neon_vrshld_u64|__builtin_neon_vrshlq_v|__builtin_neon_vrshr_n_v|__builtin_neon_vrshrn_n_v|
-|__builtin_neon_vrshrq_n_v|__builtin_neon_vrsqrte_v|__builtin_neon_vrsqrteq_v|__builtin_neon_vrsqrts_v|
-|__builtin_neon_vrsqrtsq_v|__builtin_neon_vrsra_n_v|__builtin_neon_vrsraq_n_v|__builtin_neon_vrsubhn_v|
-|__builtin_neon_vshl_n_v|__builtin_neon_vshld_s64|__builtin_neon_vshld_u64|__builtin_neon_vshll_n_v|
-|__builtin_neon_vshlq_n_v|__builtin_neon_vshlq_v|__builtin_neon_vshr_n_v|__builtin_neon_vshrn_n_v|
-|__builtin_neon_vshrq_n_v|__builtin_neon_vsli_n_v|__builtin_neon_vsliq_n_v|__builtin_neon_vsqadd_v|
-|__builtin_neon_vsqaddb_u8|__builtin_neon_vsqaddq_v|__builtin_neon_vsqrt_v|__builtin_neon_vsqrtq_v|
-|__builtin_neon_vsra_n_v|__builtin_neon_vsraq_n_v|__builtin_neon_vsri_n_v|__builtin_neon_vsriq_n_v|
-|__builtin_neon_vst1_x2_v|__builtin_neon_vst1_x3_v|__builtin_neon_vst1_x4_v|__builtin_neon_vst1q_v|
-|__builtin_neon_vst1q_x2_v|__builtin_neon_vst1q_x3_v|__builtin_neon_vst1q_x4_v|__builtin_neon_vst2q_v|
-|__builtin_neon_vst3q_v|__builtin_neon_vst4q_v|__builtin_neon_vstrq_p128|__builtin_neon_vsubd_s64|
-|__builtin_neon_vsubd_u64|__builtin_neon_vsubhn_v|__builtin_neon_vtbl1_v|__builtin_neon_vtbl2_v|
-|__builtin_neon_vtbl3_v|__builtin_neon_vtbl4_v|__builtin_neon_vtbx1_v|__builtin_neon_vtbx2_v|
-|__builtin_neon_vtbx3_v|__builtin_neon_vtbx4_v|__builtin_neon_vtrnq_v|__builtin_neon_vtstd_s64|
-|__builtin_neon_vtstd_u64|__builtin_neon_vtstq_v|__builtin_neon_vuqadd_v|__builtin_neon_vuqaddb_s8|
-|__builtin_neon_vuqaddq_v|__builtin_neon_vuzpq_v|__builtin_neon_vzipq_v|__builtin_nextafterf128|
-|__builtin_nexttowardf128|__builtin_os_log_format|__builtin_remainderf128|__builtin_return_address|
-|__builtin_rotateleft16|__builtin_rotateleft32|__builtin_rotateleft64|__builtin_rotateright16|
-|__builtin_rotateright32|__builtin_rotateright64|__builtin_rotateright8|__builtin_roundevenf128|
-|__builtin_roundevenf16|__builtin_sadd_overflow|__builtin_saddl_overflow|__builtin_saddll_overflow|
-|__builtin_set_flt_rounds|__builtin_shufflevector|__builtin_smul_overflow|__builtin_smull_overflow|
-|__builtin_smulll_overflow|__builtin_ssub_overflow|__builtin_ssubl_overflow|__builtin_ssubll_overflow|
-|__builtin_stdarg_start|__builtin_sub_overflow|__builtin_thread_pointer|__builtin_uadd_overflow|
-|__builtin_uaddl_overflow|__builtin_uaddll_overflow|__builtin_umul_overflow|__builtin_umull_overflow|
-|__builtin_umulll_overflow|__builtin_unpredictable|__builtin_usub_overflow|__builtin_usubl_overflow|
-|__builtin_usubll_overflow|__builtin_vectorelements|__c11_atomic_fetch_add|__c11_atomic_fetch_and|
-|__c11_atomic_fetch_max|__c11_atomic_fetch_min|__c11_atomic_fetch_nand|__c11_atomic_fetch_sub|
-|__c11_atomic_fetch_xor|__c11_atomic_is_lock_free|__c11_atomic_signal_fence|__c11_atomic_thread_fence|
-|__hip_atomic_fetch_add|__hip_atomic_fetch_and|__hip_atomic_fetch_max|__hip_atomic_fetch_min|
-|__hip_atomic_fetch_sub|__hip_atomic_fetch_xor|__is_nothrow_destructible|__opencl_atomic_exchange|
-|__opencl_atomic_fetch_add|__opencl_atomic_fetch_and|__opencl_atomic_fetch_max|__opencl_atomic_fetch_min|
-|__opencl_atomic_fetch_or|__opencl_atomic_fetch_sub|__opencl_atomic_fetch_xor|__scoped_atomic_add_fetch|
-|__scoped_atomic_and_fetch|__scoped_atomic_exchange|__scoped_atomic_fetch_add|__scoped_atomic_fetch_and|
-|__scoped_atomic_fetch_max|__scoped_atomic_fetch_min|__scoped_atomic_fetch_or|__scoped_atomic_fetch_sub|
-|__scoped_atomic_fetch_xor|__scoped_atomic_load_n|__scoped_atomic_max_fetch|__scoped_atomic_min_fetch|
-|__scoped_atomic_or_fetch|__scoped_atomic_store_n|__scoped_atomic_sub_fetch|__scoped_atomic_xor_fetch|
-|__sync_add_and_fetch_1|__sync_add_and_fetch_16|__sync_add_and_fetch_2|__sync_add_and_fetch_4|
-|__sync_add_and_fetch_8|__sync_and_and_fetch_1|__sync_and_and_fetch_16|__sync_and_and_fetch_2|
-|__sync_and_and_fetch_4|__sync_and_and_fetch_8|__sync_fetch_and_add_1|__sync_fetch_and_add_16|
-|__sync_fetch_and_add_2|__sync_fetch_and_add_4|__sync_fetch_and_add_8|__sync_fetch_and_and_1|
-|__sync_fetch_and_and_16|__sync_fetch_and_and_2|__sync_fetch_and_and_4|__sync_fetch_and_and_8|
-|__sync_fetch_and_nand_1|__sync_fetch_and_nand_16|__sync_fetch_and_nand_2|__sync_fetch_and_nand_4|
-|__sync_fetch_and_nand_8|__sync_fetch_and_or_16|__sync_fetch_and_sub_1|__sync_fetch_and_sub_16|
-|__sync_fetch_and_sub_2|__sync_fetch_and_sub_4|__sync_fetch_and_sub_8|__sync_fetch_and_xor_1|
-|__sync_fetch_and_xor_16|__sync_fetch_and_xor_2|__sync_fetch_and_xor_4|__sync_fetch_and_xor_8|
-|__sync_lock_release_16|__sync_lock_test_and_set|__sync_nand_and_fetch_1|__sync_nand_and_fetch_16|
-|__sync_nand_and_fetch_2|__sync_nand_and_fetch_4|__sync_nand_and_fetch_8|__sync_or_and_fetch_16|
-|__sync_sub_and_fetch_1|__sync_sub_and_fetch_16|__sync_sub_and_fetch_2|__sync_sub_and_fetch_4|
-|__sync_sub_and_fetch_8|__sync_xor_and_fetch_1|__sync_xor_and_fetch_16|__sync_xor_and_fetch_2|
-|__sync_xor_and_fetch_4|__sync_xor_and_fetch_8|__warn_memset_zero_len|
+priv const prof_has_builtin_both_1_arm64_arm_len6: str = """
+|__builtin_arm_prefetch|__builtin_neon_vabdd_f64|__builtin_neon_vabdq_v|__builtin_neon_vabds_f32|
+|__builtin_neon_vabsd_s64|__builtin_neon_vabsq_v|__builtin_neon_vaddd_s64|__builtin_neon_vaddd_u64|
+|__builtin_neon_vaddhn_v|__builtin_neon_vaddlv_s16|__builtin_neon_vaddlv_s32|__builtin_neon_vaddlv_s8|
+|__builtin_neon_vaddlv_u16|__builtin_neon_vaddlv_u32|__builtin_neon_vaddlv_u8|__builtin_neon_vaddlvq_s8|
+|__builtin_neon_vaddlvq_u8|__builtin_neon_vaddq_p128|__builtin_neon_vaddq_v|__builtin_neon_vaddv_f32|
+|__builtin_neon_vaddv_s16|__builtin_neon_vaddv_s32|__builtin_neon_vaddv_s8|__builtin_neon_vaddv_u16|
+|__builtin_neon_vaddv_u32|__builtin_neon_vaddv_u8|__builtin_neon_vaddvq_f32|__builtin_neon_vaddvq_f64|
+|__builtin_neon_vaddvq_s16|__builtin_neon_vaddvq_s32|__builtin_neon_vaddvq_s64|__builtin_neon_vaddvq_s8|
+|__builtin_neon_vaddvq_u16|__builtin_neon_vaddvq_u32|__builtin_neon_vaddvq_u64|__builtin_neon_vaddvq_u8|
+|__builtin_neon_vbslq_v|__builtin_neon_vcage_v|__builtin_neon_vcaged_f64|__builtin_neon_vcageq_v|
+|__builtin_neon_vcages_f32|__builtin_neon_vcagt_v|__builtin_neon_vcagtd_f64|__builtin_neon_vcagtq_v|
+|__builtin_neon_vcagts_f32|__builtin_neon_vcale_v|__builtin_neon_vcaled_f64|__builtin_neon_vcaleq_v|
+|__builtin_neon_vcales_f32|__builtin_neon_vcalt_v|__builtin_neon_vcaltd_f64|__builtin_neon_vcaltq_v|
+|__builtin_neon_vcalts_f32|__builtin_neon_vceqd_f64|__builtin_neon_vceqd_s64|__builtin_neon_vceqd_u64|
+|__builtin_neon_vceqs_f32|__builtin_neon_vceqz_v|__builtin_neon_vceqzd_f64|__builtin_neon_vceqzd_s64|
+|__builtin_neon_vceqzd_u64|__builtin_neon_vceqzq_v|__builtin_neon_vceqzs_f32|__builtin_neon_vcged_f64|
+|__builtin_neon_vcged_s64|__builtin_neon_vcged_u64|__builtin_neon_vcges_f32|__builtin_neon_vcgez_v|
+|__builtin_neon_vcgezd_f64|__builtin_neon_vcgezd_s64|__builtin_neon_vcgezq_v|__builtin_neon_vcgezs_f32|
+|__builtin_neon_vcgtd_f64|__builtin_neon_vcgtd_s64|__builtin_neon_vcgtd_u64|__builtin_neon_vcgts_f32|
+|__builtin_neon_vcgtz_v|__builtin_neon_vcgtzd_f64|__builtin_neon_vcgtzd_s64|__builtin_neon_vcgtzq_v|
+|__builtin_neon_vcgtzs_f32|__builtin_neon_vcled_f64|__builtin_neon_vcled_s64|__builtin_neon_vcled_u64|
+|__builtin_neon_vcles_f32|__builtin_neon_vclez_v|__builtin_neon_vclezd_f64|__builtin_neon_vclezd_s64|
+|__builtin_neon_vclezq_v|__builtin_neon_vclezs_f32|__builtin_neon_vclsq_v|__builtin_neon_vcltd_f64|
+|__builtin_neon_vcltd_s64|__builtin_neon_vcltd_u64|__builtin_neon_vclts_f32|__builtin_neon_vcltz_v|
+|__builtin_neon_vcltzd_f64|__builtin_neon_vcltzd_s64|__builtin_neon_vcltzq_v|__builtin_neon_vcltzs_f32|
+|__builtin_neon_vclzq_v|__builtin_neon_vcntq_v|__builtin_neon_vcvt_f32_v|__builtin_neon_vcvt_f64_v|
+|__builtin_neon_vcvt_s32_v|__builtin_neon_vcvt_s64_v|__builtin_neon_vcvt_u32_v|__builtin_neon_vcvt_u64_v|
+|__builtin_neon_vextq_v|__builtin_neon_vfmaq_v|__builtin_neon_vhadd_v|__builtin_neon_vhaddq_v|
+|__builtin_neon_vhsub_v|__builtin_neon_vhsubq_v|__builtin_neon_vld1_dup_v|__builtin_neon_vld1_x2_v|
+|__builtin_neon_vld1_x3_v|__builtin_neon_vld1_x4_v|__builtin_neon_vld1q_v|__builtin_neon_vld1q_x2_v|
+|__builtin_neon_vld1q_x3_v|__builtin_neon_vld1q_x4_v|__builtin_neon_vld2_dup_v|__builtin_neon_vld2q_v|
+|__builtin_neon_vld3_dup_v|__builtin_neon_vld3q_v|__builtin_neon_vld4_dup_v|__builtin_neon_vld4q_v|
+|__builtin_neon_vldrq_p128|__builtin_neon_vmaxnm_v|__builtin_neon_vmaxnmq_v|__builtin_neon_vmaxq_v|
+|__builtin_neon_vmaxv_f32|__builtin_neon_vmaxv_s16|__builtin_neon_vmaxv_s32|__builtin_neon_vmaxv_s8|
+|__builtin_neon_vmaxv_u16|__builtin_neon_vmaxv_u32|__builtin_neon_vmaxv_u8|__builtin_neon_vmaxvq_f32|
+|__builtin_neon_vmaxvq_f64|__builtin_neon_vmaxvq_s16|__builtin_neon_vmaxvq_s32|__builtin_neon_vmaxvq_s8|
+|__builtin_neon_vmaxvq_u16|__builtin_neon_vmaxvq_u32|__builtin_neon_vmaxvq_u8|__builtin_neon_vminnm_v|
+|__builtin_neon_vminnmq_v|__builtin_neon_vminq_v|__builtin_neon_vminv_f32|__builtin_neon_vminv_s16|
+|__builtin_neon_vminv_s32|__builtin_neon_vminv_s8|__builtin_neon_vminv_u16|__builtin_neon_vminv_u32|
+|__builtin_neon_vminv_u8|__builtin_neon_vminvq_f32|__builtin_neon_vminvq_f64|__builtin_neon_vminvq_s16|
+|__builtin_neon_vminvq_s32|__builtin_neon_vminvq_s8|__builtin_neon_vminvq_u16|__builtin_neon_vminvq_u32|
+|__builtin_neon_vminvq_u8|__builtin_neon_vmovl_v|__builtin_neon_vmovn_v|__builtin_neon_vmul_n_f64|
+|__builtin_neon_vmull_v|__builtin_neon_vmulq_v|__builtin_neon_vmulx_v|__builtin_neon_vmulxd_f64|
+|__builtin_neon_vmulxq_v|__builtin_neon_vmulxs_f32|__builtin_neon_vnegd_s64|__builtin_neon_vpadal_v|
+|__builtin_neon_vpadalq_v|__builtin_neon_vpadd_v|__builtin_neon_vpaddd_f64|__builtin_neon_vpaddd_s64|
+|__builtin_neon_vpaddd_u64|__builtin_neon_vpaddl_v|__builtin_neon_vpaddlq_v|__builtin_neon_vpaddq_v|
+|__builtin_neon_vpadds_f32|__builtin_neon_vpmax_v|__builtin_neon_vpmaxnm_v|__builtin_neon_vpmaxnmq_v|
+|__builtin_neon_vpmaxq_v|__builtin_neon_vpmaxs_f32|__builtin_neon_vpmin_v|__builtin_neon_vpminnm_v|
+|__builtin_neon_vpminnmq_v|__builtin_neon_vpminq_v|__builtin_neon_vpmins_f32|__builtin_neon_vqabs_v|
+|__builtin_neon_vqabsb_s8|__builtin_neon_vqabsd_s64|__builtin_neon_vqabsh_s16|__builtin_neon_vqabsq_v|
+|__builtin_neon_vqabss_s32|__builtin_neon_vqadd_v|__builtin_neon_vqaddb_s8|__builtin_neon_vqaddb_u8|
+|__builtin_neon_vqaddd_s64|__builtin_neon_vqaddd_u64|__builtin_neon_vqaddh_s16|__builtin_neon_vqaddh_u16|
+|__builtin_neon_vqaddq_v|__builtin_neon_vqadds_s32|__builtin_neon_vqadds_u32|__builtin_neon_vqdmlal_v|
+|__builtin_neon_vqdmlsl_v|__builtin_neon_vqdmulh_v|__builtin_neon_vqdmulhq_v|__builtin_neon_vqdmull_v|
+|__builtin_neon_vqmovn_v|__builtin_neon_vqmovun_v|__builtin_neon_vqneg_v|__builtin_neon_vqnegb_s8|
+|__builtin_neon_vqnegd_s64|__builtin_neon_vqnegh_s16|__builtin_neon_vqnegq_v|__builtin_neon_vqnegs_s32|
+|__builtin_neon_vqrdmulh_v|__builtin_neon_vqrshl_v|__builtin_neon_vqrshlb_s8|__builtin_neon_vqrshlb_u8|
+|__builtin_neon_vqrshlq_v|__builtin_neon_vqshl_n_v|__builtin_neon_vqshl_v|__builtin_neon_vqshlb_s8|
+|__builtin_neon_vqshlb_u8|__builtin_neon_vqshld_s64|__builtin_neon_vqshld_u64|__builtin_neon_vqshlh_s16|
+|__builtin_neon_vqshlh_u16|__builtin_neon_vqshlq_n_v|__builtin_neon_vqshlq_v|__builtin_neon_vqshls_s32|
+|__builtin_neon_vqshls_u32|__builtin_neon_vqshlu_n_v|__builtin_neon_vqshrn_n_v|__builtin_neon_vqsub_v|
+|__builtin_neon_vqsubb_s8|__builtin_neon_vqsubb_u8|__builtin_neon_vqsubd_s64|__builtin_neon_vqsubd_u64|
+|__builtin_neon_vqsubh_s16|__builtin_neon_vqsubh_u16|__builtin_neon_vqsubq_v|__builtin_neon_vqsubs_s32|
+|__builtin_neon_vqsubs_u32|__builtin_neon_vqtbl1_v|__builtin_neon_vqtbl1q_v|__builtin_neon_vqtbl2_v|
+|__builtin_neon_vqtbl2q_v|__builtin_neon_vqtbl3_v|__builtin_neon_vqtbl3q_v|__builtin_neon_vqtbl4_v|
+|__builtin_neon_vqtbl4q_v|__builtin_neon_vqtbx1_v|__builtin_neon_vqtbx1q_v|__builtin_neon_vqtbx2_v|
+|__builtin_neon_vqtbx2q_v|__builtin_neon_vqtbx3_v|__builtin_neon_vqtbx3q_v|__builtin_neon_vqtbx4_v|
+|__builtin_neon_vqtbx4q_v|__builtin_neon_vraddhn_v|__builtin_neon_vrbit_v|__builtin_neon_vrbitq_v|
+|__builtin_neon_vrecpe_v|__builtin_neon_vrecpeq_v|__builtin_neon_vrecps_v|__builtin_neon_vrecpsq_v|
+|__builtin_neon_vrhadd_v|__builtin_neon_vrhaddq_v|__builtin_neon_vrnda_v|__builtin_neon_vrndaq_v|
+|__builtin_neon_vrndi_v|__builtin_neon_vrndiq_v|__builtin_neon_vrndm_v|__builtin_neon_vrndmq_v|
+|__builtin_neon_vrndn_v|__builtin_neon_vrndnq_v|__builtin_neon_vrndns_f32|__builtin_neon_vrndp_v|
+|__builtin_neon_vrndpq_v|__builtin_neon_vrndq_v|__builtin_neon_vrndx_v|__builtin_neon_vrndxq_v|
+|__builtin_neon_vrshl_v|__builtin_neon_vrshld_s64|__builtin_neon_vrshld_u64|__builtin_neon_vrshlq_v|
+|__builtin_neon_vrshr_n_v|__builtin_neon_vrshrn_n_v|__builtin_neon_vrshrq_n_v|__builtin_neon_vrsqrte_v|
+|__builtin_neon_vrsqrteq_v|__builtin_neon_vrsqrts_v|__builtin_neon_vrsqrtsq_v|__builtin_neon_vrsra_n_v|
+|__builtin_neon_vrsraq_n_v|__builtin_neon_vrsubhn_v|__builtin_neon_vshl_n_v|__builtin_neon_vshld_s64|
+|__builtin_neon_vshld_u64|__builtin_neon_vshll_n_v|__builtin_neon_vshlq_n_v|__builtin_neon_vshlq_v|
+|__builtin_neon_vshr_n_v|__builtin_neon_vshrn_n_v|__builtin_neon_vshrq_n_v|__builtin_neon_vsli_n_v|
+|__builtin_neon_vsliq_n_v|__builtin_neon_vsqadd_v|__builtin_neon_vsqaddb_u8|__builtin_neon_vsqaddq_v|
+|__builtin_neon_vsqrt_v|__builtin_neon_vsqrtq_v|__builtin_neon_vsra_n_v|__builtin_neon_vsraq_n_v|
+|__builtin_neon_vsri_n_v|__builtin_neon_vsriq_n_v|__builtin_neon_vst1_x2_v|__builtin_neon_vst1_x3_v|
+|__builtin_neon_vst1_x4_v|__builtin_neon_vst1q_v|__builtin_neon_vst1q_x2_v|__builtin_neon_vst1q_x3_v|
+|__builtin_neon_vst1q_x4_v|__builtin_neon_vst2q_v|__builtin_neon_vst3q_v|__builtin_neon_vst4q_v|
+|__builtin_neon_vstrq_p128|__builtin_neon_vsubd_s64|__builtin_neon_vsubd_u64|__builtin_neon_vsubhn_v|
+|__builtin_neon_vtbl1_v|__builtin_neon_vtbl2_v|__builtin_neon_vtbl3_v|__builtin_neon_vtbl4_v|
+|__builtin_neon_vtbx1_v|__builtin_neon_vtbx2_v|__builtin_neon_vtbx3_v|__builtin_neon_vtbx4_v|
+|__builtin_neon_vtrnq_v|__builtin_neon_vtstd_s64|__builtin_neon_vtstd_u64|__builtin_neon_vtstq_v|
+|__builtin_neon_vuqadd_v|__builtin_neon_vuqaddb_s8|__builtin_neon_vuqaddq_v|__builtin_neon_vuzpq_v|
+|__builtin_neon_vzipq_v|
 """
 
-priv const prof_has_builtin_both_1_len7: str = """
-|__atomic_compare_exchange_n|__builtin_alloca_with_align|__builtin_dynamic_object_size|
-|__builtin_elementwise_add_sat|__builtin_elementwise_ceil|__builtin_elementwise_exp2|
-|__builtin_elementwise_floor|__builtin_elementwise_log10|__builtin_elementwise_log2|
-|__builtin_elementwise_rint|__builtin_elementwise_round|__builtin_elementwise_sqrt|
-|__builtin_elementwise_sub_sat|__builtin_elementwise_trunc|__builtin_extract_return_addr|
-|__builtin_frob_return_addr|__builtin_hlsl_create_handle|__builtin_matrix_transpose|
+priv const prof_has_builtin_both_1_arm64_arm_len7: str = """
 |__builtin_neon_splat_lane_v|__builtin_neon_splat_laneq_v|__builtin_neon_splatq_lane_v|
 |__builtin_neon_splatq_laneq_v|__builtin_neon_vaddlvq_s16|__builtin_neon_vaddlvq_s32|
 |__builtin_neon_vaddlvq_u16|__builtin_neon_vaddlvq_u32|__builtin_neon_vcvt_f16_f32|
@@ -1185,31 +1304,237 @@ priv const prof_has_builtin_both_1_len7: str = """
 |__builtin_neon_vst1_lane_v|__builtin_neon_vst1q_lane_v|__builtin_neon_vst2_lane_v|
 |__builtin_neon_vst2q_lane_v|__builtin_neon_vst3_lane_v|__builtin_neon_vst3q_lane_v|
 |__builtin_neon_vst4_lane_v|__builtin_neon_vst4q_lane_v|__builtin_neon_vuqaddd_s64|
-|__builtin_neon_vuqaddh_s16|__builtin_neon_vuqadds_s32|__builtin_nontemporal_load|
-|__builtin_nontemporal_store|__builtin_readcyclecounter|__scoped_atomic_exchange_n|
-|__scoped_atomic_fetch_nand|__scoped_atomic_nand_fetch|__sync_bool_compare_and_swap|
-|__sync_lock_test_and_set_1|__sync_lock_test_and_set_16|__sync_lock_test_and_set_2|
-|__sync_lock_test_and_set_4|__sync_lock_test_and_set_8|__sync_val_compare_and_swap|
-|__sync_val_compare_and_swap_1|__sync_val_compare_and_swap_2|__sync_val_compare_and_swap_4|
-|__sync_val_compare_and_swap_8|
+|__builtin_neon_vuqaddh_s16|__builtin_neon_vuqadds_s32|
+"""
+
+priv const prof_has_builtin_both_1_arm64_arm_len8: str = """
+|__builtin_neon_vcvtd_n_f64_s64|__builtin_neon_vcvtd_n_f64_u64|__builtin_neon_vcvtd_n_s64_f64|
+|__builtin_neon_vcvtd_n_u64_f64|__builtin_neon_vcvts_n_f32_s32|__builtin_neon_vcvts_n_f32_u32|
+|__builtin_neon_vcvts_n_s32_f32|__builtin_neon_vcvts_n_u32_f32|__builtin_neon_vdupd_laneq_f64|
+|__builtin_neon_vdupd_laneq_i64|__builtin_neon_vduph_laneq_i16|__builtin_neon_vdups_laneq_f32|
+|__builtin_neon_vdups_laneq_i32|__builtin_neon_vfmad_laneq_f64|__builtin_neon_vfmas_laneq_f32|
+|__builtin_neon_vqdmlalh_lane_s16|__builtin_neon_vqdmlalh_laneq_s16|__builtin_neon_vqdmlals_lane_s32|
+|__builtin_neon_vqdmlals_laneq_s32|__builtin_neon_vqdmlslh_lane_s16|__builtin_neon_vqdmlslh_laneq_s16|
+|__builtin_neon_vqdmlsls_lane_s32|__builtin_neon_vqdmlsls_laneq_s32|__builtin_neon_vqdmulh_laneq_v|
+|__builtin_neon_vqdmulhq_lane_v|__builtin_neon_vqdmulhq_laneq_v|__builtin_neon_vqrdmulh_lane_v|
+|__builtin_neon_vqrdmulh_laneq_v|__builtin_neon_vqrdmulhq_lane_v|__builtin_neon_vqrdmulhq_laneq_v|
+|__builtin_neon_vqrshrund_n_s64|__builtin_neon_vqrshrunh_n_s16|__builtin_neon_vqrshruns_n_s32|
+"""
+
+priv const prof_has_builtin_both_1_len1: str = """
+|_Exit|abort|abs|acos|acosf|acosh|acosl|asin|asinf|asinh|asinl|atan|atan2|atanf|atanh|atanl|cabs|cabsf|cabsl|
+|cacos|carg|cargf|cargl|casin|catan|cbrt|cbrtf|cbrtl|ccos|ccosf|ccosh|ccosl|ceil|ceilf|ceill|cexp|cexpf|
+|cexpl|cimag|clog|clogf|clogl|conj|conjf|conjl|cos|cosf|cosh|coshf|coshl|cosl|cpow|cpowf|cpowl|cproj|creal|
+|csin|csinf|csinh|csinl|csqrt|ctan|ctanf|ctanh|ctanl|erf|erfc|erfcf|erfcl|erff|erfl|exit|exp|exp2|exp2f|
+|exp2l|expf|expl|expm1|fabs|fabsf|fabsl|fdim|fdimf|fdiml|floor|fma|fmaf|fmal|fmax|fmaxf|fmaxl|fmin|fminf|
+|fminl|fmod|fmodf|fmodl|fopen|fread|free|frexp|hypot|ilogb|labs|ldexp|llabs|log|log10|log1p|log2|log2f|log2l|
+|logb|logbf|logbl|logf|logl|lrint|modf|modff|modfl|nan|nanf|nanl|pow|powf|powl|rint|rintf|rintl|round|scanf|
+|sin|sinf|sinh|sinhf|sinhl|sinl|sqrt|sqrtf|sqrtl|tan|tanf|tanh|tanhf|tanhl|tanl|trunc|vfork|
+"""
+
+priv const prof_has_builtin_both_1_len2: str = """
+|__cospi|__cospif|__exp10|__exp10f|__finite|__finitef|__finitel|__sinpi|__sinpif|__tanpi|__tanpif|_setjmp|
+|acoshf|acoshl|asinhf|asinhl|atan2f|atan2l|atanhf|atanhl|cacosf|cacosh|cacoshf|cacoshl|cacosl|calloc|casinf|
+|casinh|casinhf|casinhl|casinl|catanf|catanh|catanhf|catanhl|catanl|ccoshf|ccoshl|cimagf|cimagl|copysign|
+|copysignf|copysignl|cprojf|cprojl|crealf|creall|csinhf|csinhl|csqrtf|csqrtl|ctanhf|ctanhl|expm1f|expm1l|
+|floorf|floorl|fprintf|frexpf|frexpl|fscanf|fwrite|hypotf|hypotl|ilogbf|ilogbl|isalnum|isalpha|isblank|
+|iscntrl|isdigit|isgraph|islower|isprint|ispunct|isspace|isupper|isxdigit|ldexpf|ldexpl|lgamma|lgammaf|
+|lgammal|llrint|llrintf|llrintl|llround|llroundf|llroundl|log10f|log10l|log1pf|log1pl|longjmp|lrintf|lrintl|
+|lround|lroundf|lroundl|malloc|memchr|memcmp|memcpy|memmove|memset|nearbyint|nextafter|printf|realloc|
+|remainder|remquo|remquof|remquol|roundeven|roundf|roundl|savectx|scalbln|scalblnf|scalblnl|scalbn|scalbnf|
+|scalbnl|setjmp|sigsetjmp|snprintf|sprintf|sscanf|strcat|strchr|strcmp|strcpy|strcspn|strerror|strlen|
+|strncat|strncmp|strncpy|strpbrk|strrchr|strspn|strstr|strtod|strtof|strtok|strtol|strtold|strtoll|strtoul|
+|strtoull|strxfrm|tgamma|tgammaf|tgammal|tolower|toupper|truncf|truncl|va_copy|va_end|va_start|vfprintf|
+|vfscanf|vprintf|vscanf|vsnprintf|vsprintf|vsscanf|wcschr|wcscmp|wcslen|wcsncmp|wmemchr|wmemcmp|wmemcpy|
+|wmemmove|
+"""
+
+priv const prof_has_builtin_both_1_len3: str = """
+|__atomic_load|__builtin_abs|__builtin_clz|__builtin_cos|__builtin_ctz|__builtin_erf|__builtin_exp|
+|__builtin_ffs|__builtin_fma|__builtin_inf|__builtin_log|__builtin_nan|__builtin_pow|__builtin_sin|
+|__builtin_tan|__sigsetjmp|__sync_swap|__sync_swap_1|__sync_swap_2|__sync_swap_4|__sync_swap_8|aligned_alloc|
+|getcontext|nearbyintf|nearbyintl|nextafterf|nextafterl|nexttoward|nexttowardf|nexttowardl|remainderf|
+|remainderl|roundevenf|roundevenl|
+"""
+
+priv const prof_has_builtin_both_1_len4: str = """
+|__atomic_clear|__atomic_exchange|__atomic_fetch_or|__atomic_load_n|__atomic_or_fetch|__atomic_store|
+|__atomic_store_n|__builtin_COLUMN|__builtin_FILE|__builtin_LINE|__builtin_abort|__builtin_acos|
+|__builtin_acosf|__builtin_acosh|__builtin_acoshf|__builtin_acoshl|__builtin_acosl|__builtin_addc|
+|__builtin_addcb|__builtin_addcl|__builtin_addcll|__builtin_addcs|__builtin_alloca|__builtin_asin|
+|__builtin_asinf|__builtin_asinh|__builtin_asinhf|__builtin_asinhl|__builtin_asinl|__builtin_assume|
+|__builtin_atan|__builtin_atan2|__builtin_atan2f|__builtin_atan2l|__builtin_atanf|__builtin_atanh|
+|__builtin_atanhf|__builtin_atanhl|__builtin_atanl|__builtin_bcmp|__builtin_bcopy|__builtin_bswap16|
+|__builtin_bswap32|__builtin_bswap64|__builtin_bzero|__builtin_cabs|__builtin_cabsf|__builtin_cabsl|
+|__builtin_cacos|__builtin_cacosf|__builtin_cacosh|__builtin_cacoshf|__builtin_cacoshl|__builtin_cacosl|
+|__builtin_calloc|__builtin_carg|__builtin_cargf|__builtin_cargl|__builtin_casin|__builtin_casinf|
+|__builtin_casinh|__builtin_casinhf|__builtin_casinhl|__builtin_casinl|__builtin_catan|__builtin_catanf|
+|__builtin_catanh|__builtin_catanhf|__builtin_catanhl|__builtin_catanl|__builtin_cbrt|__builtin_cbrtf|
+|__builtin_cbrtl|__builtin_ccos|__builtin_ccosf|__builtin_ccosh|__builtin_ccoshf|__builtin_ccoshl|
+|__builtin_ccosl|__builtin_ceil|__builtin_ceilf|__builtin_ceilf16|__builtin_ceill|__builtin_cexp|
+|__builtin_cexpf|__builtin_cexpl|__builtin_cimag|__builtin_cimagf|__builtin_cimagl|__builtin_clog|
+|__builtin_clogf|__builtin_clogl|__builtin_clrsb|__builtin_clrsbl|__builtin_clrsbll|__builtin_clzl|
+|__builtin_clzll|__builtin_clzs|__builtin_complex|__builtin_conj|__builtin_conjf|__builtin_conjl|
+|__builtin_cosf|__builtin_cosf128|__builtin_cosf16|__builtin_cosh|__builtin_coshf|__builtin_coshl|
+|__builtin_cosl|__builtin_cpow|__builtin_cpowf|__builtin_cpowl|__builtin_cproj|__builtin_cprojf|
+|__builtin_cprojl|__builtin_creal|__builtin_crealf|__builtin_creall|__builtin_csin|__builtin_csinf|
+|__builtin_csinh|__builtin_csinhf|__builtin_csinhl|__builtin_csinl|__builtin_csqrt|__builtin_csqrtf|
+|__builtin_csqrtl|__builtin_ctan|__builtin_ctanf|__builtin_ctanh|__builtin_ctanhf|__builtin_ctanhl|
+|__builtin_ctanl|__builtin_ctzl|__builtin_ctzll|__builtin_ctzs|__builtin_erfc|__builtin_erfcf|
+|__builtin_erfcl|__builtin_erff|__builtin_erff128|__builtin_erfl|__builtin_exp10|__builtin_exp10f|
+|__builtin_exp10l|__builtin_exp2|__builtin_exp2f|__builtin_exp2f16|__builtin_exp2l|__builtin_expect|
+|__builtin_expf|__builtin_expf128|__builtin_expf16|__builtin_expl|__builtin_expm1|__builtin_expm1f|
+|__builtin_expm1l|__builtin_fabs|__builtin_fabsf|__builtin_fabsf16|__builtin_fabsl|__builtin_fdim|
+|__builtin_fdimf|__builtin_fdiml|__builtin_ffsl|__builtin_ffsll|__builtin_floor|__builtin_floorf|
+|__builtin_floorl|__builtin_fmaf|__builtin_fmaf128|__builtin_fmaf16|__builtin_fmal|__builtin_fmax|
+|__builtin_fmaxf|__builtin_fmaxf16|__builtin_fmaxl|__builtin_fmin|__builtin_fminf|__builtin_fminf16|
+|__builtin_fminl|__builtin_fmod|__builtin_fmodf|__builtin_fmodf16|__builtin_fmodl|__builtin_fprintf|
+|__builtin_free|__builtin_frexp|__builtin_frexpf|__builtin_frexpl|__builtin_fscanf|__builtin_hypot|
+|__builtin_hypotf|__builtin_hypotl|__builtin_ilogb|__builtin_ilogbf|__builtin_ilogbl|__builtin_index|
+|__builtin_inff|__builtin_inff128|__builtin_inff16|__builtin_infl|__builtin_isinf|__builtin_isless|
+|__builtin_isnan|__builtin_iszero|__builtin_labs|__builtin_launder|__builtin_ldexp|__builtin_ldexpf|
+|__builtin_ldexpl|__builtin_lgamma|__builtin_lgammaf|__builtin_lgammal|__builtin_llabs|__builtin_llrint|
+|__builtin_llrintf|__builtin_llrintl|__builtin_llround|__builtin_log10|__builtin_log10f|__builtin_log10l|
+|__builtin_log1p|__builtin_log1pf|__builtin_log1pl|__builtin_log2|__builtin_log2f|__builtin_log2f16|
+|__builtin_log2l|__builtin_logb|__builtin_logbf|__builtin_logbl|__builtin_logf|__builtin_logf128|
+|__builtin_logf16|__builtin_logl|__builtin_longjmp|__builtin_lrint|__builtin_lrintf|__builtin_lrintl|
+|__builtin_lround|__builtin_lroundf|__builtin_lroundl|__builtin_malloc|__builtin_memchr|__builtin_memcmp|
+|__builtin_memcpy|__builtin_memmove|__builtin_mempcpy|__builtin_memset|__builtin_modf|__builtin_modff|
+|__builtin_modfl|__builtin_nanf|__builtin_nanf128|__builtin_nanf16|__builtin_nanl|__builtin_nans|
+|__builtin_nansf|__builtin_nansf16|__builtin_nansl|__builtin_parity|__builtin_parityl|__builtin_powf|
+|__builtin_powf128|__builtin_powf16|__builtin_powi|__builtin_powif|__builtin_powil|__builtin_powl|
+|__builtin_printf|__builtin_realloc|__builtin_remquo|__builtin_remquof|__builtin_remquol|__builtin_rindex|
+|__builtin_rint|__builtin_rintf|__builtin_rintf16|__builtin_rintl|__builtin_round|__builtin_roundf|
+|__builtin_roundl|__builtin_scalbln|__builtin_scalbn|__builtin_scalbnf|__builtin_scalbnl|__builtin_scanf|
+|__builtin_setjmp|__builtin_signbit|__builtin_sinf|__builtin_sinf128|__builtin_sinf16|__builtin_sinh|
+|__builtin_sinhf|__builtin_sinhl|__builtin_sinl|__builtin_sprintf|__builtin_sqrt|__builtin_sqrtf|
+|__builtin_sqrtf16|__builtin_sqrtl|__builtin_sscanf|__builtin_stpcpy|__builtin_stpncpy|__builtin_strcat|
+|__builtin_strchr|__builtin_strcmp|__builtin_strcpy|__builtin_strcspn|__builtin_strdup|__builtin_strlen|
+|__builtin_strncat|__builtin_strncmp|__builtin_strncpy|__builtin_strndup|__builtin_strpbrk|__builtin_strrchr|
+|__builtin_strspn|__builtin_strstr|__builtin_subc|__builtin_subcb|__builtin_subcl|__builtin_subcll|
+|__builtin_subcs|__builtin_tanf|__builtin_tanf128|__builtin_tanh|__builtin_tanhf|__builtin_tanhl|
+|__builtin_tanl|__builtin_tgamma|__builtin_tgammaf|__builtin_tgammal|__builtin_trap|__builtin_trunc|
+|__builtin_truncf|__builtin_truncl|__builtin_va_arg|__builtin_va_copy|__builtin_va_end|__builtin_vfscanf|
+|__builtin_vprintf|__builtin_vscanf|__builtin_vsscanf|__builtin_wcschr|__builtin_wcscmp|__builtin_wcslen|
+|__builtin_wcsncmp|__builtin_wmemchr|__builtin_wmemcmp|__builtin_wmemcpy|__c11_atomic_init|__c11_atomic_load|
+|__hip_atomic_load|__is_destructible|__sync_swap_16|__xray_typedevent|
+"""
+
+priv const prof_has_builtin_both_1_len5: str = """
+|_Block_object_assign|_Block_object_dispose|__arithmetic_fence|__atomic_add_fetch|__atomic_and_fetch|
+|__atomic_exchange_n|__atomic_fetch_add|__atomic_fetch_and|__atomic_fetch_max|__atomic_fetch_min|
+|__atomic_fetch_nand|__atomic_fetch_sub|__atomic_fetch_xor|__atomic_is_lock_free|__atomic_max_fetch|
+|__atomic_min_fetch|__atomic_nand_fetch|__atomic_signal_fence|__atomic_sub_fetch|__atomic_test_and_set|
+|__atomic_thread_fence|__atomic_xor_fetch|__builtin_FILE_NAME|__builtin_FUNCTION|__builtin_acosf128|
+|__builtin_acoshf128|__builtin_addressof|__builtin_align_down|__builtin_align_up|__builtin_annotation|
+|__builtin_asinf128|__builtin_asinhf128|__builtin_atan2f128|__builtin_atanf128|__builtin_atanhf128|
+|__builtin_available|__builtin_bit_cast|__builtin_bitreverse8|__builtin_cbrtf128|__builtin_ceilf128|
+|__builtin_char_memchr|__builtin_choose_expr|__builtin_constant_p|__builtin_copysign|__builtin_copysignf|
+|__builtin_copysignf16|__builtin_copysignl|__builtin_coshf128|__builtin_debugtrap|__builtin_dump_struct|
+|__builtin_dwarf_cfa|__builtin_eh_return|__builtin_erfcf128|__builtin_exp10f128|__builtin_exp10f16|
+|__builtin_exp2f128|__builtin_expm1f128|__builtin_fabsf128|__builtin_fdimf128|__builtin_floorf128|
+|__builtin_floorf16|__builtin_flt_rounds|__builtin_fmaxf128|__builtin_fminf128|__builtin_fmodf128|
+|__builtin_fpclassify|__builtin_frexpf128|__builtin_frexpf16|__builtin_huge_val|__builtin_huge_valf|
+|__builtin_huge_valf16|__builtin_huge_vall|__builtin_hypotf128|__builtin_ilogbf128|__builtin_is_aligned|
+|__builtin_isfinite|__builtin_isfpclass|__builtin_isgreater|__builtin_isinf_sign|__builtin_islessequal|
+|__builtin_isnormal|__builtin_issignaling|__builtin_issubnormal|__builtin_isunordered|__builtin_ldexpf128|
+|__builtin_ldexpf16|__builtin_lgammaf128|__builtin_llrintf128|__builtin_llroundf|__builtin_llroundf128|
+|__builtin_llroundl|__builtin_log10f128|__builtin_log10f16|__builtin_log1pf128|__builtin_log2f128|
+|__builtin_logbf128|__builtin_lrintf128|__builtin_lroundf128|__builtin_modff128|__builtin_ms_va_copy|
+|__builtin_ms_va_end|__builtin_ms_va_start|__builtin_nansf128|__builtin_nearbyint|__builtin_nearbyintf|
+|__builtin_nearbyintl|__builtin_nextafter|__builtin_nextafterf|__builtin_nextafterl|__builtin_nexttoward|
+|__builtin_nexttowardf|__builtin_nexttowardl|__builtin_object_size|__builtin_offsetof|__builtin_parityll|
+|__builtin_popcount|__builtin_popcountl|__builtin_popcountll|__builtin_prefetch|__builtin_reduce_add|
+|__builtin_reduce_and|__builtin_reduce_max|__builtin_reduce_min|__builtin_reduce_mul|__builtin_reduce_or|
+|__builtin_reduce_xor|__builtin_remainder|__builtin_remainderf|__builtin_remainderl|__builtin_remquof128|
+|__builtin_rintf128|__builtin_rotateleft8|__builtin_roundeven|__builtin_roundevenf|__builtin_roundevenl|
+|__builtin_roundf128|__builtin_roundf16|__builtin_scalblnf|__builtin_scalblnf128|__builtin_scalblnl|
+|__builtin_scalbnf128|__builtin_signbitf|__builtin_signbitl|__builtin_sinhf128|__builtin_snprintf|
+|__builtin_sqrtf128|__builtin_strcasecmp|__builtin_strncasecmp|__builtin_tanhf128|__builtin_tgammaf128|
+|__builtin_truncf128|__builtin_truncf16|__builtin_unreachable|__builtin_unwind_init|__builtin_va_start|
+|__builtin_vfprintf|__builtin_vsnprintf|__builtin_vsprintf|__builtin_wmemmove|__c11_atomic_exchange|
+|__c11_atomic_fetch_or|__c11_atomic_store|__hip_atomic_exchange|__hip_atomic_fetch_or|__hip_atomic_store|
+|__opencl_atomic_init|__opencl_atomic_load|__opencl_atomic_store|__scoped_atomic_load|__scoped_atomic_store|
+|__sync_add_and_fetch|__sync_and_and_fetch|__sync_fetch_and_add|__sync_fetch_and_and|__sync_fetch_and_max|
+|__sync_fetch_and_min|__sync_fetch_and_nand|__sync_fetch_and_or|__sync_fetch_and_or_1|__sync_fetch_and_or_2|
+|__sync_fetch_and_or_4|__sync_fetch_and_or_8|__sync_fetch_and_sub|__sync_fetch_and_umax|
+|__sync_fetch_and_umin|__sync_fetch_and_xor|__sync_lock_release|__sync_lock_release_1|__sync_lock_release_2|
+|__sync_lock_release_4|__sync_lock_release_8|__sync_nand_and_fetch|__sync_or_and_fetch|__sync_or_and_fetch_1|
+|__sync_or_and_fetch_2|__sync_or_and_fetch_4|__sync_or_and_fetch_8|__sync_sub_and_fetch|__sync_synchronize|
+|__sync_xor_and_fetch|__xray_customevent|
+"""
+
+priv const prof_has_builtin_both_1_len6: str = """
+|__atomic_always_lock_free|__atomic_compare_exchange|__builtin___clear_cache|__builtin___fprintf_chk|
+|__builtin___memccpy_chk|__builtin___memcpy_chk|__builtin___memmove_chk|__builtin___mempcpy_chk|
+|__builtin___memset_chk|__builtin___printf_chk|__builtin___snprintf_chk|__builtin___sprintf_chk|
+|__builtin___stpcpy_chk|__builtin___stpncpy_chk|__builtin___strcat_chk|__builtin___strcpy_chk|
+|__builtin___strncat_chk|__builtin___strncpy_chk|__builtin___vfprintf_chk|__builtin___vprintf_chk|
+|__builtin___vsnprintf_chk|__builtin___vsprintf_chk|__builtin_add_overflow|__builtin_assume_aligned|
+|__builtin_bitreverse16|__builtin_bitreverse32|__builtin_bitreverse64|__builtin_canonicalize|
+|__builtin_canonicalizef|__builtin_canonicalizef16|__builtin_canonicalizel|__builtin_classify_type|
+|__builtin_convertvector|__builtin_copysignf128|__builtin_dwarf_sp_column|__builtin_elementwise_abs|
+|__builtin_elementwise_cos|__builtin_elementwise_exp|__builtin_elementwise_fma|__builtin_elementwise_log|
+|__builtin_elementwise_max|__builtin_elementwise_min|__builtin_elementwise_pow|__builtin_elementwise_sin|
+|__builtin_extend_pointer|__builtin_frame_address|__builtin_function_start|__builtin_huge_valf128|
+|__builtin_isgreaterequal|__builtin_islessgreater|__builtin_memcpy_inline|__builtin_memset_inline|
+|__builtin_mul_overflow|__builtin_nearbyintf128|__builtin_nextafterf128|__builtin_nexttowardf128|
+|__builtin_os_log_format|__builtin_remainderf128|__builtin_return_address|__builtin_rotateleft16|
+|__builtin_rotateleft32|__builtin_rotateleft64|__builtin_rotateright16|__builtin_rotateright32|
+|__builtin_rotateright64|__builtin_rotateright8|__builtin_roundevenf128|__builtin_roundevenf16|
+|__builtin_sadd_overflow|__builtin_saddl_overflow|__builtin_saddll_overflow|__builtin_set_flt_rounds|
+|__builtin_shufflevector|__builtin_smul_overflow|__builtin_smull_overflow|__builtin_smulll_overflow|
+|__builtin_ssub_overflow|__builtin_ssubl_overflow|__builtin_ssubll_overflow|__builtin_stdarg_start|
+|__builtin_sub_overflow|__builtin_thread_pointer|__builtin_uadd_overflow|__builtin_uaddl_overflow|
+|__builtin_uaddll_overflow|__builtin_umul_overflow|__builtin_umull_overflow|__builtin_umulll_overflow|
+|__builtin_unpredictable|__builtin_usub_overflow|__builtin_usubl_overflow|__builtin_usubll_overflow|
+|__builtin_vectorelements|__c11_atomic_fetch_add|__c11_atomic_fetch_and|__c11_atomic_fetch_max|
+|__c11_atomic_fetch_min|__c11_atomic_fetch_nand|__c11_atomic_fetch_sub|__c11_atomic_fetch_xor|
+|__c11_atomic_is_lock_free|__c11_atomic_signal_fence|__c11_atomic_thread_fence|__hip_atomic_fetch_add|
+|__hip_atomic_fetch_and|__hip_atomic_fetch_max|__hip_atomic_fetch_min|__hip_atomic_fetch_sub|
+|__hip_atomic_fetch_xor|__is_nothrow_destructible|__opencl_atomic_exchange|__opencl_atomic_fetch_add|
+|__opencl_atomic_fetch_and|__opencl_atomic_fetch_max|__opencl_atomic_fetch_min|__opencl_atomic_fetch_or|
+|__opencl_atomic_fetch_sub|__opencl_atomic_fetch_xor|__scoped_atomic_add_fetch|__scoped_atomic_and_fetch|
+|__scoped_atomic_exchange|__scoped_atomic_fetch_add|__scoped_atomic_fetch_and|__scoped_atomic_fetch_max|
+|__scoped_atomic_fetch_min|__scoped_atomic_fetch_or|__scoped_atomic_fetch_sub|__scoped_atomic_fetch_xor|
+|__scoped_atomic_load_n|__scoped_atomic_max_fetch|__scoped_atomic_min_fetch|__scoped_atomic_or_fetch|
+|__scoped_atomic_store_n|__scoped_atomic_sub_fetch|__scoped_atomic_xor_fetch|__sync_add_and_fetch_1|
+|__sync_add_and_fetch_16|__sync_add_and_fetch_2|__sync_add_and_fetch_4|__sync_add_and_fetch_8|
+|__sync_and_and_fetch_1|__sync_and_and_fetch_16|__sync_and_and_fetch_2|__sync_and_and_fetch_4|
+|__sync_and_and_fetch_8|__sync_fetch_and_add_1|__sync_fetch_and_add_16|__sync_fetch_and_add_2|
+|__sync_fetch_and_add_4|__sync_fetch_and_add_8|__sync_fetch_and_and_1|__sync_fetch_and_and_16|
+|__sync_fetch_and_and_2|__sync_fetch_and_and_4|__sync_fetch_and_and_8|__sync_fetch_and_nand_1|
+|__sync_fetch_and_nand_16|__sync_fetch_and_nand_2|__sync_fetch_and_nand_4|__sync_fetch_and_nand_8|
+|__sync_fetch_and_or_16|__sync_fetch_and_sub_1|__sync_fetch_and_sub_16|__sync_fetch_and_sub_2|
+|__sync_fetch_and_sub_4|__sync_fetch_and_sub_8|__sync_fetch_and_xor_1|__sync_fetch_and_xor_16|
+|__sync_fetch_and_xor_2|__sync_fetch_and_xor_4|__sync_fetch_and_xor_8|__sync_lock_release_16|
+|__sync_lock_test_and_set|__sync_nand_and_fetch_1|__sync_nand_and_fetch_16|__sync_nand_and_fetch_2|
+|__sync_nand_and_fetch_4|__sync_nand_and_fetch_8|__sync_or_and_fetch_16|__sync_sub_and_fetch_1|
+|__sync_sub_and_fetch_16|__sync_sub_and_fetch_2|__sync_sub_and_fetch_4|__sync_sub_and_fetch_8|
+|__sync_xor_and_fetch_1|__sync_xor_and_fetch_16|__sync_xor_and_fetch_2|__sync_xor_and_fetch_4|
+|__sync_xor_and_fetch_8|__warn_memset_zero_len|
+"""
+
+priv const prof_has_builtin_both_1_len7: str = """
+|__atomic_compare_exchange_n|__builtin_alloca_with_align|__builtin_dynamic_object_size|
+|__builtin_elementwise_add_sat|__builtin_elementwise_ceil|__builtin_elementwise_exp2|
+|__builtin_elementwise_floor|__builtin_elementwise_log10|__builtin_elementwise_log2|
+|__builtin_elementwise_rint|__builtin_elementwise_round|__builtin_elementwise_sqrt|
+|__builtin_elementwise_sub_sat|__builtin_elementwise_trunc|__builtin_extract_return_addr|
+|__builtin_frob_return_addr|__builtin_hlsl_create_handle|__builtin_matrix_transpose|
+|__builtin_nontemporal_load|__builtin_nontemporal_store|__builtin_readcyclecounter|
+|__scoped_atomic_exchange_n|__scoped_atomic_fetch_nand|__scoped_atomic_nand_fetch|
+|__sync_bool_compare_and_swap|__sync_lock_test_and_set_1|__sync_lock_test_and_set_16|
+|__sync_lock_test_and_set_2|__sync_lock_test_and_set_4|__sync_lock_test_and_set_8|
+|__sync_val_compare_and_swap|__sync_val_compare_and_swap_1|__sync_val_compare_and_swap_2|
+|__sync_val_compare_and_swap_4|__sync_val_compare_and_swap_8|
 """
 
 priv const prof_has_builtin_both_1_len8: str = """
 |__builtin___get_unsafe_stack_ptr|__builtin___get_unsafe_stack_top|__builtin_alloca_uninitialized|
 |__builtin_assume_separate_storage|__builtin_call_with_static_chain|__builtin_eh_return_data_regno|
 |__builtin_elementwise_bitreverse|__builtin_elementwise_copysign|__builtin_elementwise_nearbyint|
-|__builtin_elementwise_roundeven|__builtin_expect_with_probability|__builtin_neon_vcvtd_n_f64_s64|
-|__builtin_neon_vcvtd_n_f64_u64|__builtin_neon_vcvtd_n_s64_f64|__builtin_neon_vcvtd_n_u64_f64|
-|__builtin_neon_vcvts_n_f32_s32|__builtin_neon_vcvts_n_f32_u32|__builtin_neon_vcvts_n_s32_f32|
-|__builtin_neon_vcvts_n_u32_f32|__builtin_neon_vdupd_laneq_f64|__builtin_neon_vdupd_laneq_i64|
-|__builtin_neon_vduph_laneq_i16|__builtin_neon_vdups_laneq_f32|__builtin_neon_vdups_laneq_i32|
-|__builtin_neon_vfmad_laneq_f64|__builtin_neon_vfmas_laneq_f32|__builtin_neon_vqdmlalh_lane_s16|
-|__builtin_neon_vqdmlalh_laneq_s16|__builtin_neon_vqdmlals_lane_s32|__builtin_neon_vqdmlals_laneq_s32|
-|__builtin_neon_vqdmlslh_lane_s16|__builtin_neon_vqdmlslh_laneq_s16|__builtin_neon_vqdmlsls_lane_s32|
-|__builtin_neon_vqdmlsls_laneq_s32|__builtin_neon_vqdmulh_laneq_v|__builtin_neon_vqdmulhq_lane_v|
-|__builtin_neon_vqdmulhq_laneq_v|__builtin_neon_vqrdmulh_lane_v|__builtin_neon_vqrdmulh_laneq_v|
-|__builtin_neon_vqrdmulhq_lane_v|__builtin_neon_vqrdmulhq_laneq_v|__builtin_neon_vqrshrund_n_s64|
-|__builtin_neon_vqrshrunh_n_s16|__builtin_neon_vqrshruns_n_s32|__builtin_nondeterministic_value|
+|__builtin_elementwise_roundeven|__builtin_expect_with_probability|__builtin_nondeterministic_value|
 |__builtin_omp_required_simd_align|__builtin_preserve_access_index|__scoped_atomic_compare_exchange|
 |__sync_bool_compare_and_swap_1|__sync_bool_compare_and_swap_16|__sync_bool_compare_and_swap_2|
 |__sync_bool_compare_and_swap_4|__sync_bool_compare_and_swap_8|__sync_val_compare_and_swap_16|
@@ -1227,6 +1552,95 @@ priv const prof_has_builtin_both_1_len9: str = """
 priv const prof_has_builtin_both_1_len10: str = """
 |__builtin___CFStringMakeConstantString|__builtin___NSStringMakeConstantString|
 |__builtin_alloca_with_align_uninitialized|__opencl_atomic_compare_exchange_strong|
+"""
+
+priv const prof_has_builtin_both_1_x64: str = """
+|__builtin_ia32_addcarryx_u64|__builtin_ia32_blendpd|__builtin_ia32_blendps|__builtin_ia32_blendvpd|
+|__builtin_ia32_blendvps|__builtin_ia32_crc32di|__builtin_ia32_crc32hi|__builtin_ia32_crc32qi|
+|__builtin_ia32_crc32si|__builtin_ia32_cvtsd2si64|__builtin_ia32_cvtss2si64|__builtin_ia32_cvttsd2si64|
+|__builtin_ia32_cvttss2si64|__builtin_ia32_dppd|__builtin_ia32_dpps|__builtin_ia32_fxrstor|
+|__builtin_ia32_fxrstor64|__builtin_ia32_fxsave|__builtin_ia32_fxsave64|__builtin_ia32_insertps128|
+|__builtin_ia32_movnti64|__builtin_ia32_mpsadbw128|__builtin_ia32_packusdw128|__builtin_ia32_pblendvb128|
+|__builtin_ia32_pblendw128|__builtin_ia32_pcmpestri128|__builtin_ia32_pcmpestria128|
+|__builtin_ia32_pcmpestric128|__builtin_ia32_pcmpestrio128|__builtin_ia32_pcmpestris128|
+|__builtin_ia32_pcmpestriz128|__builtin_ia32_pcmpestrm128|__builtin_ia32_pcmpistri128|
+|__builtin_ia32_pcmpistria128|__builtin_ia32_pcmpistric128|__builtin_ia32_pcmpistrio128|
+|__builtin_ia32_pcmpistris128|__builtin_ia32_pcmpistriz128|__builtin_ia32_pcmpistrm128|
+|__builtin_ia32_phminposuw128|__builtin_ia32_pmuldq128|__builtin_ia32_ptestc128|__builtin_ia32_ptestnzc128|
+|__builtin_ia32_ptestz128|__builtin_ia32_readeflags_u64|__builtin_ia32_roundpd|__builtin_ia32_roundps|
+|__builtin_ia32_roundsd|__builtin_ia32_roundss|__builtin_ia32_subborrow_u64|__builtin_ia32_tzcnt_u64|
+|__builtin_ia32_vec_ext_v16qi|__builtin_ia32_vec_set_v16qi|__builtin_ia32_vec_set_v2di|
+|__builtin_ia32_vec_set_v4si|__builtin_ia32_writeeflags_u64|
+"""
+
+priv const prof_has_builtin_both_1_x86_x64: str = """
+|__builtin_cpu_init|__builtin_cpu_is|__builtin_cpu_supports|__builtin_ia32_addcarryx_u32|
+|__builtin_ia32_addsubpd|__builtin_ia32_addsubps|__builtin_ia32_clflush|__builtin_ia32_cmpeqpd|
+|__builtin_ia32_cmpeqps|__builtin_ia32_cmpeqsd|__builtin_ia32_cmpeqss|__builtin_ia32_cmplepd|
+|__builtin_ia32_cmpleps|__builtin_ia32_cmplesd|__builtin_ia32_cmpless|__builtin_ia32_cmpltpd|
+|__builtin_ia32_cmpltps|__builtin_ia32_cmpltsd|__builtin_ia32_cmpltss|__builtin_ia32_cmpneqpd|
+|__builtin_ia32_cmpneqps|__builtin_ia32_cmpneqsd|__builtin_ia32_cmpneqss|__builtin_ia32_cmpnlepd|
+|__builtin_ia32_cmpnleps|__builtin_ia32_cmpnlesd|__builtin_ia32_cmpnless|__builtin_ia32_cmpnltpd|
+|__builtin_ia32_cmpnltps|__builtin_ia32_cmpnltsd|__builtin_ia32_cmpnltss|__builtin_ia32_cmpordpd|
+|__builtin_ia32_cmpordps|__builtin_ia32_cmpordsd|__builtin_ia32_cmpordss|__builtin_ia32_cmpunordpd|
+|__builtin_ia32_cmpunordps|__builtin_ia32_cmpunordsd|__builtin_ia32_cmpunordss|__builtin_ia32_comieq|
+|__builtin_ia32_comige|__builtin_ia32_comigt|__builtin_ia32_comile|__builtin_ia32_comilt|
+|__builtin_ia32_comineq|__builtin_ia32_comisdeq|__builtin_ia32_comisdge|__builtin_ia32_comisdgt|
+|__builtin_ia32_comisdle|__builtin_ia32_comisdlt|__builtin_ia32_comisdneq|__builtin_ia32_cvtpd2dq|
+|__builtin_ia32_cvtpd2pi|__builtin_ia32_cvtpd2ps|__builtin_ia32_cvtpi2pd|__builtin_ia32_cvtpi2ps|
+|__builtin_ia32_cvtps2dq|__builtin_ia32_cvtps2pi|__builtin_ia32_cvtsd2si|__builtin_ia32_cvtsd2ss|
+|__builtin_ia32_cvtss2si|__builtin_ia32_cvttpd2dq|__builtin_ia32_cvttpd2pi|__builtin_ia32_cvttps2dq|
+|__builtin_ia32_cvttps2pi|__builtin_ia32_cvttsd2si|__builtin_ia32_cvttss2si|__builtin_ia32_emms|
+|__builtin_ia32_haddpd|__builtin_ia32_haddps|__builtin_ia32_hsubpd|__builtin_ia32_hsubps|
+|__builtin_ia32_lddqu|__builtin_ia32_ldmxcsr|__builtin_ia32_lfence|__builtin_ia32_maskmovdqu|
+|__builtin_ia32_maskmovq|__builtin_ia32_maxpd|__builtin_ia32_maxps|__builtin_ia32_maxsd|__builtin_ia32_maxss|
+|__builtin_ia32_mfence|__builtin_ia32_minpd|__builtin_ia32_minps|__builtin_ia32_minsd|__builtin_ia32_minss|
+|__builtin_ia32_monitor|__builtin_ia32_movmskpd|__builtin_ia32_movmskps|__builtin_ia32_movnti|
+|__builtin_ia32_movntq|__builtin_ia32_mwait|__builtin_ia32_pabsb|__builtin_ia32_pabsd|__builtin_ia32_pabsw|
+|__builtin_ia32_packssdw|__builtin_ia32_packssdw128|__builtin_ia32_packsswb|__builtin_ia32_packsswb128|
+|__builtin_ia32_packuswb|__builtin_ia32_packuswb128|__builtin_ia32_paddb|__builtin_ia32_paddd|
+|__builtin_ia32_paddq|__builtin_ia32_paddsb|__builtin_ia32_paddsw|__builtin_ia32_paddusb|
+|__builtin_ia32_paddusw|__builtin_ia32_paddw|__builtin_ia32_palignr|__builtin_ia32_palignr128|
+|__builtin_ia32_pand|__builtin_ia32_pandn|__builtin_ia32_pause|__builtin_ia32_pavgb|__builtin_ia32_pavgb128|
+|__builtin_ia32_pavgw|__builtin_ia32_pavgw128|__builtin_ia32_pcmpeqb|__builtin_ia32_pcmpeqd|
+|__builtin_ia32_pcmpeqw|__builtin_ia32_pcmpgtb|__builtin_ia32_pcmpgtd|__builtin_ia32_pcmpgtw|
+|__builtin_ia32_phaddd|__builtin_ia32_phaddd128|__builtin_ia32_phaddsw|__builtin_ia32_phaddsw128|
+|__builtin_ia32_phaddw|__builtin_ia32_phaddw128|__builtin_ia32_phsubd|__builtin_ia32_phsubd128|
+|__builtin_ia32_phsubsw|__builtin_ia32_phsubsw128|__builtin_ia32_phsubw|__builtin_ia32_phsubw128|
+|__builtin_ia32_pmaddubsw|__builtin_ia32_pmaddubsw128|__builtin_ia32_pmaddwd|__builtin_ia32_pmaddwd128|
+|__builtin_ia32_pmaxsw|__builtin_ia32_pmaxub|__builtin_ia32_pminsw|__builtin_ia32_pminub|
+|__builtin_ia32_pmovmskb|__builtin_ia32_pmovmskb128|__builtin_ia32_pmulhrsw|__builtin_ia32_pmulhrsw128|
+|__builtin_ia32_pmulhuw|__builtin_ia32_pmulhuw128|__builtin_ia32_pmulhw|__builtin_ia32_pmulhw128|
+|__builtin_ia32_pmullw|__builtin_ia32_pmuludq|__builtin_ia32_pmuludq128|__builtin_ia32_por|
+|__builtin_ia32_psadbw|__builtin_ia32_psadbw128|__builtin_ia32_pshufb|__builtin_ia32_pshufb128|
+|__builtin_ia32_pshufd|__builtin_ia32_pshufhw|__builtin_ia32_pshuflw|__builtin_ia32_pshufw|
+|__builtin_ia32_psignb|__builtin_ia32_psignb128|__builtin_ia32_psignd|__builtin_ia32_psignd128|
+|__builtin_ia32_psignw|__builtin_ia32_psignw128|__builtin_ia32_pslld|__builtin_ia32_pslld128|
+|__builtin_ia32_pslldi|__builtin_ia32_pslldi128|__builtin_ia32_pslldqi128_byteshift|__builtin_ia32_psllq|
+|__builtin_ia32_psllq128|__builtin_ia32_psllqi|__builtin_ia32_psllqi128|__builtin_ia32_psllw|
+|__builtin_ia32_psllw128|__builtin_ia32_psllwi|__builtin_ia32_psllwi128|__builtin_ia32_psrad|
+|__builtin_ia32_psrad128|__builtin_ia32_psradi|__builtin_ia32_psradi128|__builtin_ia32_psraw|
+|__builtin_ia32_psraw128|__builtin_ia32_psrawi|__builtin_ia32_psrawi128|__builtin_ia32_psrld|
+|__builtin_ia32_psrld128|__builtin_ia32_psrldi|__builtin_ia32_psrldi128|__builtin_ia32_psrldqi128_byteshift|
+|__builtin_ia32_psrlq|__builtin_ia32_psrlq128|__builtin_ia32_psrlqi|__builtin_ia32_psrlqi128|
+|__builtin_ia32_psrlw|__builtin_ia32_psrlw128|__builtin_ia32_psrlwi|__builtin_ia32_psrlwi128|
+|__builtin_ia32_psubb|__builtin_ia32_psubd|__builtin_ia32_psubq|__builtin_ia32_psubsb|__builtin_ia32_psubsw|
+|__builtin_ia32_psubusb|__builtin_ia32_psubusw|__builtin_ia32_psubw|__builtin_ia32_punpckhbw|
+|__builtin_ia32_punpckhdq|__builtin_ia32_punpckhwd|__builtin_ia32_punpcklbw|__builtin_ia32_punpckldq|
+|__builtin_ia32_punpcklwd|__builtin_ia32_pxor|__builtin_ia32_rcpps|__builtin_ia32_rcpss|__builtin_ia32_rdpmc|
+|__builtin_ia32_rdtsc|__builtin_ia32_rdtscp|__builtin_ia32_readeflags_u32|__builtin_ia32_rsqrtps|
+|__builtin_ia32_rsqrtss|__builtin_ia32_sfence|__builtin_ia32_shufpd|__builtin_ia32_shufps|
+|__builtin_ia32_sqrtpd|__builtin_ia32_sqrtps|__builtin_ia32_sqrtsd|__builtin_ia32_sqrtss|
+|__builtin_ia32_stmxcsr|__builtin_ia32_subborrow_u32|__builtin_ia32_tzcnt_u16|__builtin_ia32_tzcnt_u32|
+|__builtin_ia32_ucomieq|__builtin_ia32_ucomige|__builtin_ia32_ucomigt|__builtin_ia32_ucomile|
+|__builtin_ia32_ucomilt|__builtin_ia32_ucomineq|__builtin_ia32_ucomisdeq|__builtin_ia32_ucomisdge|
+|__builtin_ia32_ucomisdgt|__builtin_ia32_ucomisdle|__builtin_ia32_ucomisdlt|__builtin_ia32_ucomisdneq|
+|__builtin_ia32_undef128|__builtin_ia32_undef256|__builtin_ia32_undef512|__builtin_ia32_vec_ext_v2di|
+|__builtin_ia32_vec_ext_v2si|__builtin_ia32_vec_ext_v4hi|__builtin_ia32_vec_ext_v4sf|
+|__builtin_ia32_vec_ext_v4si|__builtin_ia32_vec_ext_v8hi|__builtin_ia32_vec_init_v2si|
+|__builtin_ia32_vec_init_v4hi|__builtin_ia32_vec_init_v8qi|__builtin_ia32_vec_set_v4hi|
+|__builtin_ia32_vec_set_v8hi|__builtin_ia32_wbinvd|__builtin_ia32_writeeflags_u32|__rdtsc|_mm_clflush|
+|_mm_getcsr|_mm_lfence|_mm_mfence|_mm_pause|_mm_prefetch|_mm_setcsr|_mm_sfence|
 """
 
 priv const prof_has_builtin_both_201802: str = """
@@ -1270,10 +1684,18 @@ priv const prof_has_builtin_gnu_1: str = """
 |rindex|siglongjmp|stpcpy|stpncpy|strcasecmp|strdup|strncasecmp|strndup|
 """
 
+priv const prof_has_c_attribute_c_1_arm: str = """
+|clang::__clang_arm_mve_strict_polymorphism|gnu::interrupt|
+"""
+
+priv const prof_has_c_attribute_c_1_arm64_arm: str = """
+|clang::__clang_arm_builtin_alias|
+"""
+
 priv const prof_has_c_attribute_c_1: str = """
-|clang::NSObject|clang::__clang_arm_builtin_alias|clang::aarch64_sve_pcs|clang::aarch64_vector_pcs|
-|clang::acquire_handle|clang::address_space|clang::always_inline|clang::amdgpu_kernel|clang::annotate|
-|clang::annotate_type|clang::argument_with_type_tag|clang::assume|clang::availability|
+|clang::NSObject|clang::aarch64_sve_pcs|clang::aarch64_vector_pcs|clang::acquire_handle|clang::address_space|
+|clang::always_inline|clang::amdgpu_kernel|clang::annotate|clang::annotate_type|
+|clang::argument_with_type_tag|clang::assume|clang::availability|
 |clang::available_only_in_default_eval_method|clang::blocks|clang::btf_decl_tag|clang::btf_type_tag|
 |clang::builtin_alias|clang::callback|clang::called_once|clang::cf_audited_transfer|clang::cf_consumed|
 |clang::cf_returns_not_retained|clang::cf_returns_retained|clang::cf_unknown_transfer|
@@ -1317,12 +1739,19 @@ priv const prof_has_c_attribute_c_1: str = """
 |gnu::ms_abi|gnu::ms_struct|gnu::naked|gnu::no_address_safety_analysis|gnu::no_instrument_function|
 |gnu::no_profile_instrument_function|gnu::no_randomize_layout|gnu::no_sanitize_address|
 |gnu::no_sanitize_thread|gnu::no_split_stack|gnu::no_stack_protector|gnu::nocommon|gnu::nodebug|
-|gnu::noinline|gnu::nonnull|gnu::noreturn|gnu::nothrow|gnu::packed|gnu::patchable_function_entry|gnu::pcs|
-|gnu::pure|gnu::randomize_layout|gnu::regcall|gnu::regparm|gnu::retain|gnu::returns_nonnull|
-|gnu::returns_twice|gnu::section|gnu::selectany|gnu::sentinel|gnu::stdcall|gnu::sysv_abi|gnu::target|
-|gnu::target_clones|gnu::target_version|gnu::thiscall|gnu::tls_model|gnu::transparent_union|gnu::unused|
-|gnu::used|gnu::vector_size|gnu::visibility|gnu::warn_unused|gnu::warn_unused_result|gnu::warning|gnu::weak|
-|gnu::weakref|gnu::zero_call_used_regs|
+|gnu::noinline|gnu::nonnull|gnu::noreturn|gnu::nothrow|gnu::packed|gnu::pcs|gnu::pure|gnu::randomize_layout|
+|gnu::regcall|gnu::regparm|gnu::retain|gnu::returns_nonnull|gnu::returns_twice|gnu::section|gnu::selectany|
+|gnu::sentinel|gnu::stdcall|gnu::sysv_abi|gnu::target|gnu::target_clones|gnu::target_version|gnu::thiscall|
+|gnu::tls_model|gnu::transparent_union|gnu::unused|gnu::used|gnu::vector_size|gnu::visibility|
+|gnu::warn_unused|gnu::warn_unused_result|gnu::warning|gnu::weak|gnu::weakref|gnu::zero_call_used_regs|
+"""
+
+priv const prof_has_c_attribute_c_1_arm64_x86_x64: str = """
+|gnu::patchable_function_entry|
+"""
+
+priv const prof_has_c_attribute_c_1_x86_x64: str = """
+|gnu::force_align_arg_pointer|gnu::function_return|gnu::no_caller_saved_registers|gnu::nocf_check|
 """
 
 priv const prof_has_c_attribute_c_201904: str = """
@@ -1392,26 +1821,34 @@ priv const prof_has_constexpr_builtin_gnu_1: str = """
 |bcmp|
 """
 
+priv const prof_has_cpp_attribute_cpp_1_arm: str = """
+|clang::__clang_arm_mve_strict_polymorphism|gnu::interrupt|
+"""
+
+priv const prof_has_cpp_attribute_cpp_1_arm64_arm: str = """
+|clang::__clang_arm_builtin_alias|
+"""
+
 priv const prof_has_cpp_attribute_cpp_1: str = """
-|clang::NSObject|clang::__clang_arm_builtin_alias|clang::aarch64_sve_pcs|clang::aarch64_vector_pcs|
-|clang::acquire_capability|clang::acquire_handle|clang::acquire_shared_capability|clang::address_space|
-|clang::always_destroy|clang::always_inline|clang::amdgpu_flat_work_group_size|clang::amdgpu_kernel|
-|clang::amdgpu_num_sgpr|clang::amdgpu_num_vgpr|clang::amdgpu_waves_per_eu|clang::annotate|
-|clang::annotate_type|clang::argument_with_type_tag|clang::assert_capability|clang::assert_shared_capability|
-|clang::assume|clang::availability|clang::available_only_in_default_eval_method|clang::blocks|
-|clang::btf_decl_tag|clang::btf_type_tag|clang::builtin_alias|clang::callable_when|clang::callback|
-|clang::called_once|clang::capability|clang::cf_audited_transfer|clang::cf_consumed|
-|clang::cf_returns_not_retained|clang::cf_returns_retained|clang::cf_unknown_transfer|
-|clang::cfi_canonical_jump_table|clang::code_align|clang::consumable|clang::consumable_auto_cast_state|
-|clang::consumable_set_state_on_read|clang::convergent|clang::coro_lifetimebound|
-|clang::coro_only_destroy_when_complete|clang::coro_return_type|clang::coro_wrapper|clang::cpu_dispatch|
-|clang::cpu_specific|clang::diagnose_as_builtin|clang::disable_sanitizer_instrumentation|
-|clang::disable_tail_calls|clang::enforce_read_only_placement|clang::enforce_tcb|clang::enforce_tcb_leaf|
-|clang::enum_extensibility|clang::exclude_from_explicit_instantiation|clang::exclusive_locks_required|
-|clang::fallthrough|clang::flag_enum|clang::guarded_var|clang::ibaction|clang::iboutlet|
-|clang::iboutletcollection|clang::intel_ocl_bicc|clang::internal_linkage|clang::lifetimebound|
-|clang::loader_uninitialized|clang::lto_visibility_public|clang::m68k_rtd|clang::matrix_type|
-|clang::maybe_undef|clang::mig_server_routine|clang::min_vector_width|clang::minsize|clang::musttail|
+|clang::NSObject|clang::aarch64_sve_pcs|clang::aarch64_vector_pcs|clang::acquire_capability|
+|clang::acquire_handle|clang::acquire_shared_capability|clang::address_space|clang::always_destroy|
+|clang::always_inline|clang::amdgpu_flat_work_group_size|clang::amdgpu_kernel|clang::amdgpu_num_sgpr|
+|clang::amdgpu_num_vgpr|clang::amdgpu_waves_per_eu|clang::annotate|clang::annotate_type|
+|clang::argument_with_type_tag|clang::assert_capability|clang::assert_shared_capability|clang::assume|
+|clang::availability|clang::available_only_in_default_eval_method|clang::blocks|clang::btf_decl_tag|
+|clang::btf_type_tag|clang::builtin_alias|clang::callable_when|clang::callback|clang::called_once|
+|clang::capability|clang::cf_audited_transfer|clang::cf_consumed|clang::cf_returns_not_retained|
+|clang::cf_returns_retained|clang::cf_unknown_transfer|clang::cfi_canonical_jump_table|clang::code_align|
+|clang::consumable|clang::consumable_auto_cast_state|clang::consumable_set_state_on_read|clang::convergent|
+|clang::coro_lifetimebound|clang::coro_only_destroy_when_complete|clang::coro_return_type|
+|clang::coro_wrapper|clang::cpu_dispatch|clang::cpu_specific|clang::diagnose_as_builtin|
+|clang::disable_sanitizer_instrumentation|clang::disable_tail_calls|clang::enforce_read_only_placement|
+|clang::enforce_tcb|clang::enforce_tcb_leaf|clang::enum_extensibility|
+|clang::exclude_from_explicit_instantiation|clang::exclusive_locks_required|clang::fallthrough|
+|clang::flag_enum|clang::guarded_var|clang::ibaction|clang::iboutlet|clang::iboutletcollection|
+|clang::intel_ocl_bicc|clang::internal_linkage|clang::lifetimebound|clang::loader_uninitialized|
+|clang::lto_visibility_public|clang::m68k_rtd|clang::matrix_type|clang::maybe_undef|
+|clang::mig_server_routine|clang::min_vector_width|clang::minsize|clang::musttail|
 |clang::neon_polyvector_type|clang::neon_vector_type|clang::no_builtin|clang::no_destroy|clang::no_sanitize|
 |clang::no_sanitize_memory|clang::no_speculative_load_hardening|clang::no_stack_protector|
 |clang::no_thread_safety_analysis|clang::noderef|clang::noduplicate|clang::noescape|clang::noinline|
@@ -1452,12 +1889,20 @@ priv const prof_has_cpp_attribute_cpp_1: str = """
 |gnu::no_address_safety_analysis|gnu::no_instrument_function|gnu::no_profile_instrument_function|
 |gnu::no_randomize_layout|gnu::no_sanitize_address|gnu::no_sanitize_thread|gnu::no_split_stack|
 |gnu::no_stack_protector|gnu::nocommon|gnu::nodebug|gnu::noinline|gnu::nonnull|gnu::noreturn|gnu::nothrow|
-|gnu::packed|gnu::patchable_function_entry|gnu::pcs|gnu::pure|gnu::randomize_layout|gnu::regcall|
-|gnu::regparm|gnu::retain|gnu::returns_nonnull|gnu::returns_twice|gnu::section|gnu::selectany|gnu::sentinel|
-|gnu::stdcall|gnu::sysv_abi|gnu::target|gnu::target_clones|gnu::target_version|gnu::thiscall|gnu::tls_model|
+|gnu::packed|gnu::pcs|gnu::pure|gnu::randomize_layout|gnu::regcall|gnu::regparm|gnu::retain|
+|gnu::returns_nonnull|gnu::returns_twice|gnu::section|gnu::selectany|gnu::sentinel|gnu::stdcall|
+|gnu::sysv_abi|gnu::target|gnu::target_clones|gnu::target_version|gnu::thiscall|gnu::tls_model|
 |gnu::transparent_union|gnu::unused|gnu::used|gnu::vector_size|gnu::visibility|gnu::warn_unused|
 |gnu::warn_unused_result|gnu::warning|gnu::weak|gnu::weakref|gnu::zero_call_used_regs|gsl::Owner|
 |gsl::Pointer|gsl::suppress|msvc::constexpr|
+"""
+
+priv const prof_has_cpp_attribute_cpp_1_arm64_x86_x64: str = """
+|gnu::patchable_function_entry|
+"""
+
+priv const prof_has_cpp_attribute_cpp_1_x86_x64: str = """
+|gnu::force_align_arg_pointer|gnu::function_return|gnu::no_caller_saved_registers|gnu::nocf_check|
 """
 
 priv const prof_has_cpp_attribute_cpp_200809: str = """
@@ -1500,6 +1945,10 @@ priv const prof_has_extension_cpp_1: str = """
 |cxx_attributes_on_using_declarations|datasizeof|objc_c_static_assert|
 """
 
+priv const prof_has_feature_both_1_arm64_arm_x64: str = """
+|swiftasynccc|
+"""
+
 priv const prof_has_feature_both_1: str = """
 |arc_cf_code_audited|assume_nonnull|attribute_analyzer_noreturn|attribute_availability|
 |attribute_availability_app_extension|attribute_availability_driverkit|attribute_availability_in_templates|
@@ -1515,7 +1964,7 @@ priv const prof_has_feature_both_1: str = """
 |nullability_nullable_result|nullability_on_arrays|objc_arc_fields|objc_bool|objc_bridge_id|
 |objc_bridge_id_on_typedefs|objc_nonfragile_abi|objc_property_explicit_atomic|
 |objc_protocol_qualifier_mangling|objc_subscripting|objc_weak_class|ownership_holds|ownership_returns|
-|ownership_takes|pragma_stdc_cx_limited_range|swiftasynccc|tls|
+|ownership_takes|pragma_stdc_cx_limited_range|tls|
 """
 
 priv const prof_has_feature_c_1: str = """

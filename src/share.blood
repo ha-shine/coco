@@ -14,9 +14,29 @@ extern service Pool {
     fn map(fd: i32, bytes: u64) -> u64 = "pp_map"
     fn unmap(at: u64, bytes: u64) -> i32 = "pp_unmap"
     fn view(at: u64, count: u64) -> u64 = "pp_view"
-    fn lock(fd: i32, byte: u64, on: bool) -> i32 = "pp_lock"
+    fn lock(fd: i32, byte: u64, on: bool, wait: bool) -> i32 = "pp_lock"
     fn hash(data: [u8], mut digest: [u32]) = "pp_hash"
-    fn binary(path: [u8], mut digest: [u32]) -> i32 = "pp_binary"
+    fn skip(s: [u8], mut state: [u64]) = "pp_skip"
+    fn buffer() -> u64 = "pp_buffer"
+    fn buffer_size() -> u64 = "pp_buffer_size"
+    fn read(path: [u8], mut facts: [u64]) -> i32 = "pp_read"
+    fn size() -> u64 = "pp_pool_size"
+    fn open(fd: i32) -> bool = "pp_pool_open"
+    fn leave() = "pp_pool_leave"
+    fn next(listener: i32) -> i32 = "pp_next"
+    fn ring(n: u32) = "pp_ring"
+    fn push(task: u64, late: bool) = "pp_push"
+    fn pop(idle: bool) -> u64 = "pp_pop"
+    fn pause(n: u32) -> u32 = "pp_pause"
+    fn job(path: [u8], word: u32, mut fresh: [u32]) -> u32 = "pp_job"
+    fn job_path(job: u32) -> u32 = "pp_job_path"
+    fn open_job() -> u32 = "pp_open_job"
+    fn help(job: u32, path: [u8], n: u32) = "pp_help"
+    fn digest(job: u32, path: [u8], mut digest: [u32]) -> i32 = "pp_digest"
+    fn differs(state: [u32], pairs: [u32]) -> u64 = "pp_differs"
+    fn assign(mut state: [u32], pairs: [u32]) = "pp_assign"
+    fn gather(mut met: [u32], request: u32, paths: [u32], mut order: [u32], count: u64) -> u64 = "pp_gather"
+    fn depfile(path: [u8], target: [u8], text: [u8], words: [Word], order: [u32]) -> i32 = "pp_depfile"
 }
 
 // Rows as they are read, and the same memory in cells to fill them.
@@ -53,10 +73,11 @@ priv enum Kind {
 priv struct Op { kind: Kind, line: u32, at: u32 = 0, end: u32 = 0, arg: u32 = 0, next: u32 = 0 }
 
 // The ops of one file. guard is the word of its include guard, or 0. spelling is
-// the path that it was read by, and owner the worker that did it.
+// the path that it was read by. once is a word that no text can spell. Like a
+// macro it is live once the file must not be read again.
 @repr(C) @derive(Copy)
 priv struct Source {
-    first: u32, count: u32, guard: u32, includes: u32, spelling: u32, owner: u32,
+    first: u32, count: u32, guard: u32, includes: u32, spelling: u32, once: u32,
     digest: [u32; 4], volatile_time: bool,
 }
 
@@ -65,43 +86,112 @@ priv struct Source {
 // definition, or absence, it had then (uses, in pairs). Both lie at key in
 // Tables.lists. So do the replacements to make in the text, at..end.
 @repr(C) @derive(Copy)
-priv struct Variant { next: u32, key: u32, live: u32, uses: u32, at: u32, end: u32, truth: bool = false, owner: u32 = 0 }
+priv struct Variant { next: u32, key: u32, live: u32, uses: u32, at: u32, end: u32, truth: bool = false }
 
-// A path as reached through one configuration's search list, with the position
-// from which #include_next continues. The cells after these three are filled
-// when a worker first gets there: where the places that its includes lead to
-// start in Tables.kids, the guard of the source, and last the source.
+// A search list is a chain of links, from its first directory to LAST. Lists
+// with the same tail share its links, so what a link leads to does not depend
+// on the configuration.
 @repr(C) @derive(Copy)
-priv struct Place { path: u32, next: u32, config: u32, kids: u32, guard: u32, source: u32, spare: u64 }
+priv struct Link { dir: u32, next: u32 }
+priv const LAST: u32 = 1
+
+// A path with the link from which #include_next continues, or 0 to start over.
+// Requests that expand ordinary text have places of their own, with FULL in next.
+// The cells after these two are filled on first use. Publish the source last,
+// after the children and the fingerprint of this spelling of the path and its
+// file contents are ready.
+@repr(C) @derive(Copy)
+priv struct Place { path: u32, next: u32, kids: u32, source: u32, digest: [u32; 4] }
+priv const FULL: u32 = 0x80000000
 priv const PLACE: u64 = 8
-priv const KIDS: u64 = 3
-priv const GUARD: u64 = 4
-priv const SOURCE: u64 = 5
+priv const KIDS: u64 = 2
+priv const SOURCE: u64 = 3
+priv const DIGEST: u64 = 4
 
-// Where an include leads: place, or 0 if nowhere.
+// An operand of an include. file is the text between the delimiters and first
+// its first component, or 0 if no listing of a directory can decide about it.
+// part is a number for that component.
 @repr(C) @derive(Copy)
-priv struct Lookup { config: u32, start: u32, spec: u32, dir: u32, place: u32, owner: u32 }
+priv struct Name { file: u32, first: u32, form: u32, part: u32 }
+priv const NOTHING: u32 = 0
+priv const ANGLED: u32 = 1
+priv const QUOTED: u32 = 2
+priv const ROOTED: u32 = 3
 
-// Command-line flags: search directories, forced includes and the definitions
-// in force at the start as (word, macro) pairs, all in Tables.lists.
+// The path of a file in a directory, or 0. joined tells how it is spelled.
 @repr(C) @derive(Copy)
-priv struct Config { dirs: u32, forced: u32, defs: u32, end: u32, cpp: bool }
+priv struct Lookup { dir: u32, file: u32, joined: u32, path: u32 }
+
+// What a path does with everything it includes. It holds while
+//   - each macro or once word it consulted before setting it has the same value,
+//   - each name it looked up from the head of the search list leads to the same
+//     path. good has a bit for each head for which that is known. If an
+//     include_next follows from there, the rest of the list has to be the same
+//     too: exact is then the place that this is the result of. And
+//   - each path it imported has or has not been met, as before.
+// Then its effect is to assign the words it wrote and to meet its paths, in
+// order. hash covers all files and probes below the place. The lists follow each
+// other from at in Tables.lists: (word, value) pairs read, pairs written,
+// paths, names, and (path, met) pairs. hint is the word that differed last, and
+// the value that it has to have, or two zeros. The results of a path form a list,
+// and count is its length from here on. Row 0 is empty.
+// Most results that a search meets do not hold. The hint and the next row lie in
+// one cache line, so that those cost little.
+@repr(C) @derive(Copy)
+priv struct Memo {
+    next: u32, hint: [u32; 2], exact: u32, at: u32, reads: u32, writes: u32, paths: u32, names: u32, imports: u32,
+    head: u32, height: u32, hash: [u32; 4],
+    count: u32, good: [u32; 15],
+}
+priv const MEMO: u64 = 32
+priv const MEMO_HINT: u64 = 1
+priv const MEMO_COUNT: u64 = 16
+priv const MEMO_GOOD: u64 = 17
+priv const MEMO_HEADS: u32 = 480
+
+// Command-line flags: the number of the search list, the forced includes and the
+// definitions in force at the start as (word, macro) pairs, in Tables.lists.
+@repr(C) @derive(Copy)
+priv struct Config { head: u32, forced: u32, defs: u32, end: u32, cpp: bool }
 
 priv struct Tables {
+    // The last file that this worker has read.
+    file: view str,
     text: view str, bytes: [std.sync.Atomic<u64>], lists: Table<u32>,
     words: Table<Word>, kinds: [u8], kind_cells: [std.sync.Atomic<u8>],
     tags: [u8], tag_cells: [std.sync.Atomic<u8>], slots: [std.sync.Atomic<u32>],
     macros: Table<mx_macro>, bodies: Table<mx_body>,
     sources: Table<Source>, ops: Table<Op>, variants: Table<Variant>,
     places: Table<Place>, lookups: Table<Lookup>, configs: Table<Config>,
+    links: Table<Link>, names: Table<Name>, memos: Table<Memo>,
+    // The first link of each search list that a configuration has or that ends
+    // several of those, and the number of the list by that link.
+    heads: Table<u32>, head_of: [std.sync.Atomic<u32>],
+    // Where each name leads from each head, plus 1.
+    finds: Table<u32>,
+    // The next shorter list below each head, plus 1, and whether any directory
+    // before that has a part: 0 if not known yet, ABSENT or PRESENT.
+    tails: [std.sync.Atomic<u32>], part_of: [std.sync.Atomic<u32>], parts: [std.sync.Atomic<u8>],
     // Two cells for each block: its distinct names, then its results.
     blocks: [std.sync.Atomic<u64>],
-    // What a word stands for as a path, as a set of flags, or as a definition
-    // that many configurations share. No word is two of these.
+    // What a word stands for as a path, as a set of flags, as an operand of an
+    // include, or as a definition that many configurations share. No word is two
+    // of these.
     means: [std.sync.Atomic<u32>],
+    // The source of a path with its ordinary text.
+    texts: [std.sync.Atomic<u32>],
     parents: [std.sync.Atomic<u32>],
+    // By path: the latest result, and how often one was missing.
+    memo_of: [std.sync.Atomic<u32>], walks: [std.sync.Atomic<u32>],
+    // A hash set of the names in a directory, in Tables.lists after its mask, or
+    // 1 if it cannot be listed.
+    listings: [std.sync.Atomic<u32>],
+    // Who gets a path or a set of flags ready: 0 nobody yet, QUEUED if a task
+    // will, or BUSY. This only saves work. The first result counts.
+    claims: [std.sync.Atomic<u32>],
     body_of: [std.sync.Atomic<u32>], place_slots: [std.sync.Atomic<u32>], lookup_slots: [std.sync.Atomic<u32>],
-    // The places that includes lead to, plus 1.
+    link_slots: [std.sync.Atomic<u32>],
+    // The places that includes lead to, plus 2. 1 stands for the search list.
     kids: [std.sync.Atomic<u32>],
     used: [std.sync.Atomic<u64>],
 }
@@ -120,26 +210,33 @@ priv const IN_PLACES: u64 = 9
 priv const IN_LOOKUPS: u64 = 10
 priv const IN_CONFIGS: u64 = 11
 priv const IN_KIDS: u64 = 12
-priv const WORKERS: u64 = 13
-priv const READY: u64 = 14
-priv const RUN: [u64; 13] = [65536, 16384, 64, 64, 16, 1, 1, 64, 64, 64, 64, 1, 1024]
+priv const IN_LINKS: u64 = 13
+priv const IN_NAMES: u64 = 14
+priv const IN_MEMOS: u64 = 15
+priv const IN_HEADS: u64 = 16
+priv const IN_PARTS: u64 = 17
+priv const READY: u64 = 18
+priv const RUN: [u64; 18] = [65536, 16384, 64, 64, 16, 1, 1, 64, 64, 64, 64, 1, 1024, 16, 16, 16, 1, 1]
 // Pages that nobody has written cost nothing. Text and lists have 32-bit
 // offsets. The limits lie far above the point at which a worker starts over.
-priv const ROWS: [u64; 13] = [
+priv const ROWS: [u64; 18] = [
     3221225472, 1073741824, 8388608, 16777216, 4194304, 1048576, 67108864, 33554432, 16777216, 1048576, 1048576, 65536, 268435456,
+    1048576, 65536, 4194304, 1024, 65536,
 ]
-// Slots of the place and lookup tables: where each table starts, and its size.
-// Like a word, a row moves on to the next table if the slots that it may use in
-// one table are taken.
-priv const TABLES: [(u64, u64); 3] = [(0, 65536), (65536, 524288), (589824, 4194304)]
+priv const ABSENT: u8 = 1
+priv const PRESENT: u8 = 2
+priv const TABLES: [(u64, u64); 2] = [(0, 65536), (65536, 4194304)]
 priv const TRIES: u64 = 16
-priv const SLOTS: u64 = 4784128
+priv const SLOTS: u64 = 4259840
+
+priv const QUEUED: u32 = 1
+priv const BUSY: u32 = 2
 
 @derive(Copy)
 priv struct Room { next: u64 = 0, end: u64 = 0 }
 
 // What one worker has reserved, and its mapping.
-priv struct Rooms { of: Vec<Room>, base: u64, bytes: u64, fd: i32, worker: u32 = 0 }
+priv struct Rooms { of: Vec<Room>, base: u64, bytes: u64, fd: i32 }
 
 priv fn sh_rows<T>(base: u64, mut at: u64, count: u64) -> [T] needs { Pool, std.Unsafe } {
     let from = base + at
@@ -167,8 +264,9 @@ priv fn sh_tables(base: u64, mut at: u64) -> Tables needs { Pool, std.Unsafe } {
     from = at
     let tags = sh_rows<u8>(base, mut at, 64 * MX_GROUPS)
     let tag_cells = sh_rows<std.sync.Atomic<u8>>(base, mut from, 64 * MX_GROUPS)
+    let file = std.ffi.Ptr.from_raw<view str>(Pool.view(Pool.buffer(), Pool.buffer_size())).read()
     Tables {
-        used, text, bytes, kinds, kind_cells, tags, tag_cells, slots,
+        file, used, text, bytes, kinds, kind_cells, tags, tag_cells, slots,
         lists: sh_table<u32>(base, mut at, ROWS[IN_LISTS]),
         words: sh_table<Word>(base, mut at, ROWS[IN_WORDS]),
         macros: sh_table<mx_macro>(base, mut at, ROWS[IN_MACROS]),
@@ -179,12 +277,27 @@ priv fn sh_tables(base: u64, mut at: u64) -> Tables needs { Pool, std.Unsafe } {
         places: sh_table<Place>(base, mut at, ROWS[IN_PLACES]),
         lookups: sh_table<Lookup>(base, mut at, ROWS[IN_LOOKUPS]),
         configs: sh_table<Config>(base, mut at, ROWS[IN_CONFIGS]),
+        links: sh_table<Link>(base, mut at, ROWS[IN_LINKS]),
+        names: sh_table<Name>(base, mut at, ROWS[IN_NAMES]),
+        memos: sh_table<Memo>(base, mut at, ROWS[IN_MEMOS]),
+        heads: sh_table<u32>(base, mut at, ROWS[IN_HEADS]),
+        head_of: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_LINKS]),
+        finds: sh_table<u32>(base, mut at, ROWS[IN_HEADS] * ROWS[IN_NAMES]),
+        tails: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_HEADS]),
+        part_of: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        parts: sh_rows<std.sync.Atomic<u8>>(base, mut at, ROWS[IN_HEADS] * ROWS[IN_PARTS]),
         blocks: sh_rows<std.sync.Atomic<u64>>(base, mut at, 2 * ROWS[IN_BLOCKS]),
         means: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        texts: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
         parents: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        memo_of: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        walks: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        listings: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
+        claims: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_WORDS]),
         body_of: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_MACROS]),
         place_slots: sh_rows<std.sync.Atomic<u32>>(base, mut at, SLOTS),
         lookup_slots: sh_rows<std.sync.Atomic<u32>>(base, mut at, SLOTS),
+        link_slots: sh_rows<std.sync.Atomic<u32>>(base, mut at, SLOTS),
         kids: sh_rows<std.sync.Atomic<u32>>(base, mut at, ROWS[IN_KIDS]),
     }
 }
@@ -192,23 +305,22 @@ priv fn sh_tables(base: u64, mut at: u64) -> Tables needs { Pool, std.Unsafe } {
 /// Map the tables of the pool, or private ones if fd is negative. The first
 /// worker enters the words that have fixed numbers.
 priv fn sh_open(fd: i32) -> (Tables, Rooms) needs { Pool, std.Unsafe } {
-    // The first pass only adds up the sizes.
-    let bytes = 0u64
+    // The first pass only adds up the sizes. The tables follow the pool.
+    let bytes = Pool.size()
     let _sizes = sh_tables(4096, mut bytes)
     let base = Pool.map(fd, bytes)
     assert base != 0
-    let at = 0u64
+    let at = Pool.size()
     let w = sh_tables(base, mut at)
     let r = Rooms { of: Vec.filled<Room>(ROWS.len(), Room {}), base, bytes, fd }
-    let _held = Pool.lock(fd, 0, true)
+    let _held = Pool.lock(fd, 0, true, true)
     if w.used[8 * READY].load(.Acquire) == 0 {
         // If a worker died here, this enters the same rows again.
         for table in 0..ROWS.len() { w.used[8 * table].store(0, .Relaxed) }
         mx_words_new(w, mut r)
         w.used[8 * READY].store(1, .Release)
     }
-    let _free = Pool.lock(fd, 0, false)
-    r.worker = w.used[8 * WORKERS].fetch_add(1, .Relaxed).to_u32()
+    let _free = Pool.lock(fd, 0, false, false)
     (w, r)
 }
 

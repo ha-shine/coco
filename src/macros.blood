@@ -19,6 +19,7 @@ priv const MX_VA_ARGS: u32 = 132
 priv const MX_CPP: u32 = 133
 priv const MX_CONCEPTS: u32 = 134
 priv const MX_STRICT: u32 = 135
+priv const MX_ABI: u32 = 136
 priv const MX_NONE: u32 = 0xffffffff
 // Token lists from here on lie in Expander.extra, not in the shared tables.
 priv const MX_OWN: u32 = 0x80000000
@@ -65,11 +66,14 @@ priv fn mx_words_new(w: Tables, mut r: Rooms) {
     let ascii = ""
     for c in 0u8..128 { ascii.push_byte(c) }
     for i in 0u64..128 { mx_fixed(w, mut r, ascii, i, i + 1) }
-    let names = ["defined", "##", "__VA_OPT__", "__VA_ARGS__", "\u{0}c++", "__cpp_concepts", "__STRICT_ANSI__"]
+    let names = ["defined", "##", "__VA_OPT__", "__VA_ARGS__", "\u{0}c++", "__cpp_concepts", "__STRICT_ANSI__", "\u{0}abi"]
     for name in names { mx_fixed(w, mut r, name, 0, name.len()) }
-    for table in [IN_LISTS, IN_MACROS, IN_BODIES, IN_SOURCES, IN_BLOCKS, IN_VARIANTS, IN_PLACES, IN_LOOKUPS, IN_CONFIGS, IN_KIDS] {
+    for table in [IN_LISTS, IN_MACROS, IN_BODIES, IN_SOURCES, IN_BLOCKS, IN_VARIANTS, IN_PLACES, IN_LOOKUPS, IN_CONFIGS, IN_KIDS,
+        IN_NAMES, IN_MEMOS, IN_HEADS, IN_PARTS] {
         let _none = sh_take(w, mut r, table, 1)
     }
+    // Row 1 ends every search list.
+    let _last = sh_take(w, mut r, IN_LINKS, 2)
 }
 
 priv fn mx_fixed(w: Tables, mut r: Rooms, b: [u8], from: u64, to: u64) {
@@ -1104,11 +1108,8 @@ priv fn mx_run(w: Tables, mut x: Expander, text: str, file: str, line: u64, jump
 
 priv fn mx_text(w: Tables, mut x: Expander, text: str, cond: bool) -> str {
     let words = Vec.new<u32>()
-    let counter = x.counter
-    x.counter = 0
     mx_scan(w, mut x, text, cond, false, mut words)
     let changed = mx_run(w, mut x, text, "", 1, [], false)
-    x.counter = counter
     if changed { x.out.clone() } else { text.clone() }
 }
 
@@ -1303,7 +1304,7 @@ test "words of one group fill it and move on to the next table" {
 
 test "a second worker finds words whose tags it cannot see yet" {
     let (w, one) = provide { Pool, std.Unsafe } { sh_open(-1) }
-    let two = Rooms { of: Vec.filled<Room>(ROWS.len(), Room {}), base: one.base, bytes: one.bytes, fd: -1, worker: 1 }
+    let two = Rooms { of: Vec.filled<Room>(ROWS.len(), Room {}), base: one.base, bytes: one.bytes, fd: -1 }
     for i in 0u64..500 {
         let name = "name_$i"
         let id = if i % 2 == 0 { mx_intern(w, mut one, name, 0, name.len()) } else { mx_intern(w, mut two, name, 0, name.len()) }

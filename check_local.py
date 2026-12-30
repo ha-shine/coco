@@ -42,7 +42,7 @@ def run(d):
     observed={}
     for value,expected in [(41,0),(41,2),(42,0),(42,2),(41,2)]:
         (d/'detail.h').write_text(f'#define VALUE {value}\n')
-        sp.run([sys.executable,here/'pulse.py',sys.executable,here/'check_local.py','step',d],cwd=d,check=True,stdout=sp.DEVNULL)
+        sp.run([here/'coco',sys.executable,here/'check_local.py','step',d],cwd=d,check=True,stdout=sp.DEVNULL)
         hits,digest=json.loads((d/'result.json').read_text())
         assert hits==expected and observed.setdefault(value,digest)==digest
     assert observed[41]!=observed[42]
